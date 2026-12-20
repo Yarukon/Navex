@@ -26,7 +26,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
 
     private const int REGION_MIN_AREA = 64;
 
-    private const int REGION_MERGE_AREA = 400;
+    private const int REGION_MERGE_AREA = 625;
 
     private const float POLY_MAX_EDGE_LEN = 12f;
 
@@ -36,7 +36,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
 
     private const float DETAIL_SAMPLE_DIST = 6f;
 
-    private const float DETAIL_MAX_SAMPLE_ERROR = 1f;
+    private const float DETAIL_MAX_SAMPLE_ERROR = 2.5f;
 
     private const float DROP_DOWN_MIN_HEIGHT = 0.55f;
 
@@ -69,6 +69,8 @@ public sealed class GroundNavBuilder : IGroundBuilder
         };
 
         public RcSpanPool SpanPool { get; } = new();
+
+        public RcRegions.WatershedWorkspace WatershedWorkspace { get; } = new();
 
         public uint[] SpanBuffer { get; } = new uint[cellCount];
 
@@ -108,6 +110,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
         int   WalkableClimbVoxels,
         int   WalkableHeightVoxels,
         int   WalkableRadiusVoxels,
+        int   MaxSmoothSlopeStepVoxels,
         float WalkableNormalThresholdSq,
         int   BorderSizeVoxels,
         float BorderSizeWorld,
@@ -242,11 +245,12 @@ public sealed class GroundNavBuilder : IGroundBuilder
         var tileWorldSize        = WorldBounds.EXTENT / tilesPerAxis;
         var walkableClimbVoxels  = (int)MathF.Floor(WorldCharacterPhysics.MAX_CLIMB_HEIGHT          / CELL_HEIGHT);
         var walkableHeightVoxels = (int)MathF.Ceiling(WorldCharacterPhysics.CHARACTER_HEIGHT        / CELL_HEIGHT);
-        var walkableRadiusVoxels = (int)MathF.Ceiling(WorldCharacterPhysics.COLLISION_SPHERE_RADIUS / CELL_SIZE);
-        var normalCos            = MathF.Cos(WorldCharacterPhysics.MAX_WALKABLE_SLOPE_DEG * (MathF.PI / 180f));
-        var borderSizeVoxels     = 3 + walkableRadiusVoxels;
-        var borderSizeWorld      = borderSizeVoxels * CELL_SIZE;
-        var tileSizeVoxels       = (int)MathF.Ceiling(tileWorldSize / CELL_SIZE) + (2 * borderSizeVoxels);
+        var walkableRadiusVoxels     = (int)MathF.Floor(WorldCharacterPhysics.COLLISION_SPHERE_RADIUS / CELL_SIZE);
+        var maxSmoothSlopeStepVoxels = (int)MathF.Ceiling(CELL_SIZE * MathF.Tan(WorldCharacterPhysics.MAX_WALKABLE_SLOPE_DEG * (MathF.PI / 180f)) / CELL_HEIGHT);
+        var normalCos                = MathF.Cos(WorldCharacterPhysics.MAX_WALKABLE_SLOPE_DEG * (MathF.PI / 180f));
+        var borderSizeVoxels         = 3 + walkableRadiusVoxels;
+        var borderSizeWorld          = borderSizeVoxels * CELL_SIZE;
+        var tileSizeVoxels           = (int)MathF.Ceiling(tileWorldSize / CELL_SIZE) + (2 * borderSizeVoxels);
 
         return new
         (
@@ -256,6 +260,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
             walkableClimbVoxels,
             walkableHeightVoxels,
             walkableRadiusVoxels,
+            maxSmoothSlopeStepVoxels,
             normalCos * normalCos,
             borderSizeVoxels,
             borderSizeWorld,
@@ -394,11 +399,12 @@ public sealed class GroundNavBuilder : IGroundBuilder
             shf,
             spec.WalkableNormalThresholdSq,
             spec.WalkableClimbVoxels,
+            spec.WalkableHeightVoxels,
             scratch.EnsureVertexBuffer
         );
 
         RcFilters.FilterLowHangingWalkableObstacles(telemetry, spec.WalkableClimbVoxels, shf);
-        RcFilters.FilterLedgeSpans(telemetry, spec.WalkableHeightVoxels, spec.WalkableClimbVoxels, shf);
+        FilterSlopeAwareLedgeSpans(spec.WalkableHeightVoxels, spec.WalkableClimbVoxels, spec.MaxSmoothSlopeStepVoxels, shf);
         RcFilters.FilterWalkableLowHeightSpans(telemetry, spec.WalkableHeightVoxels, shf);
 
         var chf = RcCompacts.BuildCompactHeightfield(telemetry, spec.WalkableHeightVoxels, spec.WalkableClimbVoxels, shf);
@@ -407,8 +413,10 @@ public sealed class GroundNavBuilder : IGroundBuilder
             return new(null, 0, 0);
 
         RcAreas.ErodeWalkableArea(telemetry, spec.WalkableRadiusVoxels, chf);
+        RcAreas.MedianFilterWalkableArea(telemetry, chf);
 
-        RcRegions.BuildRegionsMonotone(telemetry, chf, REGION_MIN_AREA, REGION_MERGE_AREA);
+        RcRegions.BuildDistanceField(telemetry, chf);
+        RcRegions.BuildRegions(telemetry, chf, REGION_MIN_AREA, REGION_MERGE_AREA, scratch.WatershedWorkspace);
 
         const int POLY_MAX_EDGE_LEN_VOXELS = (int)(POLY_MAX_EDGE_LEN / CELL_SIZE);
         var cset = RcContours.BuildContours
@@ -613,4 +621,104 @@ public sealed class GroundNavBuilder : IGroundBuilder
         float value
     ) =>
         (int)MathF.Round(value * 4f);
+
+    private static void FilterSlopeAwareLedgeSpans
+    (
+        int           walkableHeight,
+        int           walkableClimb,
+        int           maxSmoothSlopeStep,
+        RcHeightfield heightfield
+    )
+    {
+        var xSize = heightfield.width;
+        var zSize = heightfield.height;
+        var spans = heightfield.spans;
+        var pool  = heightfield.spanPool;
+
+        for (var z = 0; z < zSize; ++z)
+        {
+            var rowBase = z * xSize;
+
+            for (var x = 0; x < xSize; ++x)
+            for (var spanIndex = spans[x + rowBase]; spanIndex != 0; spanIndex = pool.Span(spanIndex).next)
+            {
+                ref var span = ref pool.Span(spanIndex);
+
+                if (span.area == RcRecast.RC_NULL_AREA)
+                    continue;
+
+                var floor = span.smax;
+                var ceiling = span.next != 0 ?
+                                  pool.Span(span.next).smin :
+                                  RcRecast.RC_SPAN_MAX_HEIGHT;
+
+                var lowestNeighborFloorDifference   = RcRecast.RC_SPAN_MAX_HEIGHT;
+                var lowestTraversableNeighborFloor  = floor;
+                var highestTraversableNeighborFloor = floor;
+                var maxAbsTraversableDifference     = 0;
+
+                for (var direction = 0; direction < 4; ++direction)
+                {
+                    var neighborX = x + RcRecast.GetDirOffsetX(direction);
+                    var neighborZ = z + RcRecast.GetDirOffsetY(direction);
+
+                    if (neighborX < 0      ||
+                        neighborZ < 0      ||
+                        neighborX >= xSize ||
+                        neighborZ >= zSize)
+                    {
+                        lowestNeighborFloorDifference = -walkableClimb - 1;
+                        break;
+                    }
+
+                    var neighborSpanIndex = spans[neighborX + (neighborZ * xSize)];
+                    var neighborCeiling = neighborSpanIndex != 0 ?
+                                              pool.Span(neighborSpanIndex).smin :
+                                              RcRecast.RC_SPAN_MAX_HEIGHT;
+
+                    if (Math.Min(ceiling, neighborCeiling) - floor >= walkableHeight)
+                    {
+                        lowestNeighborFloorDifference = -walkableClimb - 1;
+                        break;
+                    }
+
+                    for (; neighborSpanIndex != 0; neighborSpanIndex = pool.Span(neighborSpanIndex).next)
+                    {
+                        ref var neighborSpan  = ref pool.Span(neighborSpanIndex);
+                        var     neighborFloor = neighborSpan.smax;
+
+                        if (neighborFloor >= ceiling)
+                            break;
+
+                        neighborCeiling = neighborSpan.next != 0 ?
+                                              pool.Span(neighborSpan.next).smin :
+                                              RcRecast.RC_SPAN_MAX_HEIGHT;
+
+                        if (Math.Min(ceiling, neighborCeiling) - Math.Max(floor, neighborFloor) < walkableHeight)
+                            continue;
+
+                        var neighborFloorDifference = neighborFloor - floor;
+                        lowestNeighborFloorDifference = Math.Min(lowestNeighborFloorDifference, neighborFloorDifference);
+
+                        if (Math.Abs(neighborFloorDifference) <= walkableClimb)
+                        {
+                            lowestTraversableNeighborFloor  = Math.Min(lowestTraversableNeighborFloor, neighborFloor);
+                            highestTraversableNeighborFloor = Math.Max(highestTraversableNeighborFloor, neighborFloor);
+                            maxAbsTraversableDifference     = Math.Max(maxAbsTraversableDifference, Math.Abs(neighborFloorDifference));
+                        }
+                        else if (neighborFloorDifference < -walkableClimb)
+                            break;
+                    }
+
+                    if (lowestNeighborFloorDifference < -walkableClimb)
+                        break;
+                }
+
+                if (lowestNeighborFloorDifference < -walkableClimb ||
+                    (highestTraversableNeighborFloor - lowestTraversableNeighborFloor > walkableClimb &&
+                     maxAbsTraversableDifference > maxSmoothSlopeStep))
+                    span.area = RcRecast.RC_NULL_AREA;
+            }
+        }
+    }
 }

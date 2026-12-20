@@ -18,7 +18,7 @@ public static class WorldCharacterPhysics
 
     public const float CHARACTER_HEIGHT = COLLISION_SPHERE_CENTER_Y + COLLISION_SPHERE_RADIUS;
 
-    public const float MAX_CLIMB_HEIGHT = 0.51f;
+    public const float MAX_CLIMB_HEIGHT = 0.42f;
 
     public const float MAX_SAFE_JUMP_HEIGHT = 1.50f;
 

@@ -36,6 +36,9 @@ public static class CollisionMaterial
         if ((mat & CollisionMaterialFlags.Unlandable) != 0)
             flags |= PrimitiveFlags.Unlandable;
 
+        if ((material & 0x1F) == 0x11)
+            flags |= PrimitiveFlags.Unlandable | PrimitiveFlags.ForceUnwalkable;
+
         return flags;
     }
 

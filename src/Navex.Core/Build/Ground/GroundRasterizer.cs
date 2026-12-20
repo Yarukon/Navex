@@ -22,17 +22,19 @@ internal static class GroundRasterizer
         RcHeightfield         heightfield,
         float                 walkableNormalThresholdSq,
         int                   walkableClimbVoxels,
+        int                   walkableHeightVoxels,
         Func<int, Vector3[]>  ensureVertexBuffer
     )
     {
-        var tileMinX = heightfield.bmin.X;
-        var tileMaxX = heightfield.bmax.X;
-        var tileMinY = heightfield.bmin.Y;
-        var tileMaxY = heightfield.bmax.Y;
-        var tileMinZ = heightfield.bmin.Z;
-        var tileMaxZ = heightfield.bmax.Z;
-        var invCs    = 1.0f / heightfield.cs;
-        var invCh    = 1.0f / heightfield.ch;
+        var tileMinX   = heightfield.bmin.X;
+        var tileMaxX   = heightfield.bmax.X;
+        var tileMinY   = heightfield.bmin.Y;
+        var tileMaxY   = heightfield.bmax.Y;
+        var tileMinZ   = heightfield.bmin.Z;
+        var tileMaxZ   = heightfield.bmax.Z;
+        var invCs      = 1.0f / heightfield.cs;
+        var invCh      = 1.0f / heightfield.ch;
+        var minSpanGap = Math.Max(0, walkableHeightVoxels - 1);
 
         foreach (ref readonly var job in jobs)
         {
@@ -101,7 +103,7 @@ internal static class GroundRasterizer
                     continue;
 
                 var areaId = ResolveAreaId(flags, crossY, lenSq, walkableNormalThresholdSq);
-                RcRasterizations.RasterizeTriangleDirect
+                RasterizeTriangle
                 (
                     v1,
                     v2,
@@ -116,7 +118,8 @@ internal static class GroundRasterizer
                     heightfield,
                     invCs,
                     invCh,
-                    walkableClimbVoxels
+                    walkableClimbVoxels,
+                    minSpanGap
                 );
             }
         }
@@ -142,9 +145,6 @@ internal static class GroundRasterizer
 
         if (flags.HasFlag(PrimitiveFlags.ForceWalkable))
             return (int)NavmeshArea.Ground;
-
-        if (flags.HasFlag(PrimitiveFlags.Unlandable))
-            return RcRecast.RC_NULL_AREA;
 
         if (crossY          <= 0f ||
             crossY * crossY < walkableNormalThresholdSq * lenSq)
@@ -172,4 +172,300 @@ internal static class GroundRasterizer
             Max = center + extent
         };
     }
+
+    private static void RasterizeTriangle
+    (
+        Vector3       v0,
+        Vector3       v1,
+        Vector3       v2,
+        float         triMinX,
+        float         triMaxX,
+        float         triMinY,
+        float         triMaxY,
+        float         triMinZ,
+        float         triMaxZ,
+        int           areaId,
+        RcHeightfield heightfield,
+        float         inverseCellSize,
+        float         inverseCellHeight,
+        int           walkableClimbVoxels,
+        int           minSpanGap
+    )
+    {
+        var w                = heightfield.width;
+        var h                = heightfield.height;
+        var heightfieldBBMin = heightfield.bmin;
+        var by               = heightfield.bmax.Y - heightfieldBBMin.Y;
+        var cellSize         = heightfield.cs;
+
+        var z0 = (int)MathF.Floor((triMinZ - heightfieldBBMin.Z) * inverseCellSize);
+        var z1 = (int)MathF.Floor((triMaxZ - heightfieldBBMin.Z) * inverseCellSize);
+
+        if (z0 == z1 &&
+            z0 >= 0  &&
+            z0 < h)
+        {
+            var x0 = (int)MathF.Floor((triMinX - heightfieldBBMin.X) * inverseCellSize);
+            var x1 = (int)MathF.Floor((triMaxX - heightfieldBBMin.X) * inverseCellSize);
+
+            if (x0 == x1 &&
+                x0 >= 0  &&
+                x0 < w)
+            {
+                var spanMin = triMinY - heightfieldBBMin.Y;
+                var spanMax = triMaxY - heightfieldBBMin.Y;
+
+                if (spanMax < 0.0f ||
+                    spanMin > by)
+                    return;
+
+                if (spanMin < 0.0f)
+                    spanMin = 0f;
+
+                if (spanMax > by)
+                    spanMax = by;
+
+                var spanMinCellIndex = Math.Clamp((int)MathF.Floor(spanMin   * inverseCellHeight), 0,                    RcRecast.RC_SPAN_MAX_HEIGHT);
+                var spanMaxCellIndex = Math.Clamp((int)MathF.Ceiling(spanMax * inverseCellHeight), spanMinCellIndex + 1, RcRecast.RC_SPAN_MAX_HEIGHT);
+                AddSpan(heightfield, x0, z0, spanMinCellIndex, spanMaxCellIndex, areaId, walkableClimbVoxels, minSpanGap);
+                return;
+            }
+        }
+
+        z0 = Math.Clamp(z0, -1, h - 1);
+        z1 = Math.Clamp(z1, 0,  h - 1);
+
+        Span<Vector3> buf   = stackalloc Vector3[7 * 4];
+        var           @in   = 0;
+        var           inRow = 7;
+        var           p1    = 14;
+        var           p2    = 21;
+
+        buf[0] = v0;
+        buf[1] = v1;
+        buf[2] = v2;
+        var nvIn = 3;
+
+        for (var z = z0; z <= z1; ++z)
+        {
+            var cellZ = heightfieldBBMin.Z + (z * cellSize);
+            DividePoly(buf, @in, nvIn, inRow, out var nvRow, p1, out nvIn, cellZ + cellSize, RcAxis.RC_AXIS_Z);
+            (@in, p1) = (p1, @in);
+
+            if (nvRow < 3 || z < 0)
+                continue;
+
+            var minX = buf[inRow].X;
+            var maxX = minX;
+
+            for (var i = 1; i < nvRow; ++i)
+            {
+                var v = buf[inRow + i].X;
+                minX = MathF.Min(minX, v);
+                maxX = MathF.Max(maxX, v);
+            }
+
+            var x0 = (int)MathF.Floor((minX - heightfieldBBMin.X) * inverseCellSize);
+            var x1 = (int)MathF.Floor((maxX - heightfieldBBMin.X) * inverseCellSize);
+
+            if (x1 < 0 || x0 >= w)
+                continue;
+
+            x0 = Math.Clamp(x0, -1, w - 1);
+            x1 = Math.Clamp(x1, 0,  w - 1);
+
+            var nv2 = nvRow;
+
+            for (var x = x0; x <= x1; ++x)
+            {
+                var cx = heightfieldBBMin.X + (x * cellSize);
+                DividePoly(buf, inRow, nv2, p1, out var nv, p2, out nv2, cx + cellSize, RcAxis.RC_AXIS_X);
+                (inRow, p2) = (p2, inRow);
+
+                if (nv < 3 || x < 0)
+                    continue;
+
+                var spanMin = buf[p1].Y;
+                var spanMax = spanMin;
+
+                for (var i = 1; i < nv; ++i)
+                {
+                    var y = buf[p1 + i].Y;
+                    spanMin = MathF.Min(spanMin, y);
+                    spanMax = MathF.Max(spanMax, y);
+                }
+
+                spanMin -= heightfieldBBMin.Y;
+                spanMax -= heightfieldBBMin.Y;
+
+                if (spanMax < 0.0f || spanMin > by)
+                    continue;
+
+                if (spanMin < 0.0f)
+                    spanMin = 0f;
+
+                if (spanMax > by)
+                    spanMax = by;
+
+                var spanMinCellIndex = Math.Clamp((int)MathF.Floor(spanMin   * inverseCellHeight), 0,                    RcRecast.RC_SPAN_MAX_HEIGHT);
+                var spanMaxCellIndex = Math.Clamp((int)MathF.Ceiling(spanMax * inverseCellHeight), spanMinCellIndex + 1, RcRecast.RC_SPAN_MAX_HEIGHT);
+
+                AddSpan(heightfield, x, z, spanMinCellIndex, spanMaxCellIndex, areaId, walkableClimbVoxels, minSpanGap);
+            }
+        }
+    }
+
+    private static void DividePoly
+    (
+        Span<Vector3> vertices,
+        int           inVertsOffset,
+        int           inVertsCount,
+        int           outVerts1,
+        out int       outVerts1Count,
+        int           outVerts2,
+        out int       outVerts2Count,
+        float         axisOffset,
+        int           axis
+    )
+    {
+        var input     = vertices.Slice(inVertsOffset, inVertsCount);
+        var poly1Vert = 0;
+        var poly2Vert = 0;
+
+        if (!input.IsEmpty)
+        {
+            var previous      = input[^1];
+            var isAxisX       = axis == RcAxis.RC_AXIS_X;
+            var previousDelta = axisOffset - (isAxisX ? previous.X : previous.Z);
+
+            foreach (var point in input)
+            {
+                var delta   = axisOffset - (isAxisX ? point.X : point.Z);
+                var crosses = (delta >= 0f) != (previousDelta >= 0f);
+
+                if (crosses)
+                {
+                    var fraction     = previousDelta / (previousDelta - delta);
+                    var intersection = previous + ((point - previous) * fraction);
+                    vertices[outVerts1 + poly1Vert++] = intersection;
+                    vertices[outVerts2 + poly2Vert++] = intersection;
+                }
+
+                if (delta > 0f || (!crosses && delta >= 0f))
+                    vertices[outVerts1 + poly1Vert++] = point;
+
+                if (delta < 0f || (!crosses && delta <= 0f))
+                    vertices[outVerts2 + poly2Vert++] = point;
+
+                previous      = point;
+                previousDelta = delta;
+            }
+        }
+
+        outVerts1Count = poly1Vert;
+        outVerts2Count = poly2Vert;
+    }
+
+    private static void AddSpan
+    (
+        RcHeightfield heightfield,
+        int           x,
+        int           z,
+        int           min,
+        int           max,
+        int           areaId,
+        int           walkableClimbVoxels,
+        int           minSpanGap
+    )
+    {
+        ref var head     = ref heightfield.spans[x + (z * heightfield.width)];
+        var     pool     = heightfield.spanPool;
+        var     current  = head;
+        uint    previous = 0;
+
+        while (current != 0 && pool.Span(current).smax < min - minSpanGap)
+        {
+            previous = current;
+            current  = pool.Span(current).next;
+        }
+
+        if (current != 0 && pool.Span(current).smin <= max + minSpanGap)
+        {
+            ref var merged = ref pool.Span(current);
+            var     next   = current;
+
+            do
+            {
+                ref var span = ref pool.Span(next);
+                areaId = MergeArea(areaId, max, span.area, span.smax, walkableClimbVoxels);
+                min    = Math.Min(min, span.smin);
+                max    = Math.Max(max, span.smax);
+
+                var consumed = next;
+                next = span.next;
+
+                if (consumed != current)
+                    pool.Free(consumed);
+            }
+            while (next != 0 && pool.Span(next).smin <= max + minSpanGap);
+
+            merged.smin = min;
+            merged.smax = max;
+            merged.area = areaId;
+            merged.next = next;
+            return;
+        }
+
+        var index = pool.Alloc();
+        pool.Span(index) = new()
+        {
+            smin = min,
+            smax = max,
+            area = areaId,
+            next = current
+        };
+
+        if (previous == 0)
+            head = index;
+        else
+            pool.Span(previous).next = index;
+    }
+
+    private static int MergeArea
+    (
+        int areaA,
+        int maxA,
+        int areaB,
+        int maxB,
+        int walkableClimbVoxels
+    )
+    {
+        var diff = maxA - maxB;
+
+        if (diff > walkableClimbVoxels)
+            return areaA;
+
+        if (diff < -walkableClimbVoxels)
+            return areaB;
+
+        var priorityA = GetAreaMergePriority(areaA);
+        var priorityB = GetAreaMergePriority(areaB);
+
+        if (priorityA != priorityB)
+            return priorityA > priorityB ? areaA : areaB;
+
+        return Math.Max(areaA, areaB);
+    }
+
+    private static int GetAreaMergePriority
+    (
+        int areaId
+    ) =>
+        areaId switch
+        {
+            (int)NavmeshArea.Ground => 2,
+            (int)NavmeshArea.Water  => 1,
+            RcRecast.RC_NULL_AREA   => 0,
+            _                       => 1
+        };
 }

@@ -155,17 +155,38 @@ public class SceneDefinition
                 continue;
 
             var door = (SGDoorActionController*)controller;
+            var hasActiveRange = door->Range != null && (door->Range->Flags3 & 0x10) != 0;
 
-            foreach (var doorObject in door->DoorObjects)
+            switch (door->State)
             {
-                if (doorObject.Value != null)
-                    instances.Add((nint)doorObject.Value);
-            }
+                case SGDoorActionController.DoorState.Open:
+                case SGDoorActionController.DoorState.Opening:
+                    // 门已开启时，门扇停留在开启后的实体位置，属于静态障碍物；仅忽略门洞阻挡碰撞体
+                    foreach (var collision in new ReadOnlySpan<nint>(&door->Collision, 4))
+                    {
+                        if (collision != 0)
+                            instances.Add(collision);
+                    }
+                    break;
 
-            foreach (var collision in new ReadOnlySpan<nint>(&door->Collision, 4))
-            {
-                if (collision != 0)
-                    instances.Add(collision);
+                case SGDoorActionController.DoorState.Closed:
+                case SGDoorActionController.DoorState.Closing:
+                    // 仅当存在激活的自动感应门范围时才视为可通行；事件/锁定门保持实体碰撞
+                    if (!hasActiveRange)
+                        break;
+
+                    foreach (var doorObject in door->DoorObjects)
+                    {
+                        if (doorObject.Value != null)
+                            instances.Add((nint)doorObject.Value);
+                    }
+
+                    foreach (var collision in new ReadOnlySpan<nint>(&door->Collision, 4))
+                    {
+                        if (collision != 0)
+                            instances.Add(collision);
+                    }
+                    break;
             }
         }
 

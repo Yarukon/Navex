@@ -19,6 +19,8 @@ public sealed class GroundPlanner : IGroundPlanner
 
     private const float AVOIDANCE_PENALTY_SCALE = 8f;
 
+    private const float REOPEN_EPSILON = 1e-4f;
+
     private static readonly DtQueryDefaultFilter GroundSnapFilter = new
     (
         (int)(NavmeshPolyFlags.Ground | NavmeshPolyFlags.Water),
@@ -194,7 +196,7 @@ public sealed class GroundPlanner : IGroundPlanner
         var targetPos = reachedGoal ?
                             endSys :
                             bestNode.Position;
-        var steps = BuildSteps(mesh, query, startSys, targetPos, trace, request.DestinationTolerance, cancel);
+        var steps = BuildSteps(mesh, query, startSys, targetPos, trace, request.DestinationTolerance, request.Avoidance, cancel);
 
         if (steps.Count == 0)
             return NavigationPath.Failed(NavigationMode.Ground, request.Destination, request.DestinationTolerance);
@@ -246,11 +248,9 @@ public sealed class GroundPlanner : IGroundPlanner
             if (!TraversableFilter.PassFilter(neighborRef, nextTile, nextPoly))
                 continue;
 
-            if (nodes.TryGetValue(neighborRef, out var existing) &&
-                existing.Closed)
-                continue;
+            nodes.TryGetValue(neighborRef, out var existing);
 
-            if (!TryGetTransitionPosition(query, current.PolyRef, neighborRef, out var nextPos))
+            if (!TryGetTransitionPosition(query, current.PolyRef, neighborRef, current.Position, endPos, out var nextPos))
                 continue;
 
             var nextArea   = (NavmeshArea)nextPoly.GetArea();
@@ -260,7 +260,7 @@ public sealed class GroundPlanner : IGroundPlanner
             var tentativeG = current.G + stepCost + avoidCost;
 
             if (existing   != null &&
-                tentativeG >= existing.G)
+                tentativeG >= existing.G - REOPEN_EPSILON)
                 continue;
 
             var f = tentativeG + (heuristicWeight * Vector3.Distance(nextPos, endPos));
@@ -277,6 +277,7 @@ public sealed class GroundPlanner : IGroundPlanner
                 existing.IncomingOverlay = null;
                 existing.G               = tentativeG;
                 existing.F               = f;
+                existing.Closed          = false;
             }
 
             openSet.Enqueue(neighborRef, f);
@@ -295,15 +296,13 @@ public sealed class GroundPlanner : IGroundPlanner
     {
         foreach (var edge in edges)
         {
-            if (nodes.TryGetValue(edge.TargetPolyRef, out var existing) &&
-                existing.Closed)
-                continue;
+            nodes.TryGetValue(edge.TargetPolyRef, out var existing);
 
             var approachCost = Vector3.Distance(current.Position, edge.EntryPoint);
             var tentativeG   = current.G + approachCost + edge.Cost;
 
             if (existing   != null &&
-                tentativeG >= existing.G)
+                tentativeG >= existing.G - REOPEN_EPSILON)
                 continue;
 
             var f = tentativeG + (heuristicWeight * Vector3.Distance(edge.ExitPoint, endPos));
@@ -320,6 +319,7 @@ public sealed class GroundPlanner : IGroundPlanner
                 existing.IncomingOverlay = edge;
                 existing.G               = tentativeG;
                 existing.F               = f;
+                existing.Closed          = false;
             }
 
             openSet.Enqueue(edge.TargetPolyRef, f);
@@ -409,13 +409,14 @@ public sealed class GroundPlanner : IGroundPlanner
 
     private static List<NavigationStep> BuildSteps
     (
-        DtNavMesh           mesh,
-        DtNavMeshQuery      query,
-        Vector3             startPos,
-        Vector3             endPos,
-        List<PathTraceItem> trace,
-        float               destinationTolerance,
-        CancellationToken   cancel
+        DtNavMesh            mesh,
+        DtNavMeshQuery       query,
+        Vector3              startPos,
+        Vector3              endPos,
+        List<PathTraceItem>  trace,
+        float                destinationTolerance,
+        AvoidanceConstraint? avoidance,
+        CancellationToken    cancel
     )
     {
         var steps        = new List<NavigationStep>();
@@ -430,7 +431,7 @@ public sealed class GroundPlanner : IGroundPlanner
             {
                 if (corridor.Count > 0)
                 {
-                    AppendCorridorSteps(mesh, query, segmentStart, overlay.EntryPoint, corridor, 0f, steps);
+                    AppendCorridorSteps(mesh, query, segmentStart, overlay.EntryPoint, corridor, 0f, avoidance, cancel, steps);
                     corridor.Clear();
                 }
 
@@ -453,7 +454,7 @@ public sealed class GroundPlanner : IGroundPlanner
         }
 
         if (corridor.Count > 0)
-            AppendCorridorSteps(mesh, query, segmentStart, endPos, corridor, destinationTolerance, steps);
+            AppendCorridorSteps(mesh, query, segmentStart, endPos, corridor, destinationTolerance, avoidance, cancel, steps);
 
         return steps;
     }
@@ -466,82 +467,24 @@ public sealed class GroundPlanner : IGroundPlanner
         Vector3              endPos,
         List<long>           corridor,
         float                finalTolerance,
+        AvoidanceConstraint? avoidance,
+        CancellationToken    cancel,
         List<NavigationStep> steps
-    )
-    {
-        var       straightPath = new DtStraightPath[MAX_STRAIGHT_PATH_POINTS];
-        const int OPTIONS      = DtStraightPathOptions.DT_STRAIGHTPATH_AREA_CROSSINGS | DtStraightPathOptions.DT_STRAIGHTPATH_ALL_CROSSINGS;
-        var status = query.FindStraightPath
+    ) =>
+        steps.AddRange
         (
-            startPos.ToRecast(),
-            endPos.ToRecast(),
-            [.. corridor],
-            corridor.Count,
-            straightPath,
-            out var count,
-            straightPath.Length,
-            OPTIONS
+            GroundPathPostprocessor.BuildCorridorSteps
+            (
+                mesh,
+                query,
+                startPos,
+                endPos,
+                corridor,
+                finalTolerance,
+                avoidance,
+                cancel
+            )
         );
-
-        if (status.Failed() ||
-            count <= 0)
-        {
-            if (Vector3.DistanceSquared(startPos, endPos) > 1e-4f)
-                steps.Add(new(NavigationActionKind.Walk, startPos, endPos, finalTolerance));
-
-            return;
-        }
-
-        var prevPoint = straightPath[0].pos.ToSystem();
-        var prevRef   = straightPath[0].refs;
-
-        for (var i = 1; i < count; ++i)
-        {
-            var currPoint = straightPath[i].pos.ToSystem();
-            var currRef   = straightPath[i].refs;
-            var isLast    = i == count - 1;
-
-            if (Vector3.DistanceSquared(prevPoint, currPoint) > 1e-4f)
-            {
-                var action = ResolveStepAction(mesh, prevRef);
-                steps.Add
-                (
-                    new
-                    (
-                        action,
-                        prevPoint,
-                        currPoint,
-                        isLast ?
-                            finalTolerance :
-                            0f
-                    )
-                );
-            }
-
-            prevPoint = currPoint;
-            prevRef   = currRef;
-        }
-    }
-
-    private static NavigationActionKind ResolveStepAction
-    (
-        DtNavMesh mesh,
-        long      polyRef
-    )
-    {
-        if (polyRef == 0)
-            return NavigationActionKind.Walk;
-
-        mesh.GetTileAndPolyByRefUnsafe(polyRef, out _, out var poly);
-        return (NavmeshArea)poly.GetArea() switch
-        {
-            NavmeshArea.GeneratedUpwardJump => NavigationActionKind.Jump,
-            NavmeshArea.GeneratedDropDown   => NavigationActionKind.Drop,
-            NavmeshArea.Teleport            => NavigationActionKind.Teleport,
-            NavmeshArea.ClientPath          => NavigationActionKind.ClientPath,
-            _                               => NavigationActionKind.Walk
-        };
-    }
 
     private static NavigationActionKind MapLogicalAction
     (
@@ -612,6 +555,8 @@ public sealed class GroundPlanner : IGroundPlanner
         DtNavMeshQuery query,
         long           fromRef,
         long           toRef,
+        Vector3        fromPos,
+        Vector3        toPos,
         out Vector3    position
     )
     {
@@ -620,13 +565,22 @@ public sealed class GroundPlanner : IGroundPlanner
         if (query.GetPortalPoints(fromRef, toRef, out var left, out var right, out _, out _).Failed())
             return false;
 
-        var mid = new RcVec3f
-        (
-            (left.X + right.X) * 0.5f,
-            (left.Y + right.Y) * 0.5f,
-            (left.Z + right.Z) * 0.5f
-        );
-        position = mid.ToSystem();
+        var fromRecast = fromPos.ToRecast();
+        var toRecast   = toPos.ToRecast();
+        float t;
+
+        if (DtUtils.IntersectSegSeg2D(fromRecast, toRecast, left, right, out var s, out var t2) &&
+            s >= 0f)
+        {
+            t = Math.Clamp(t2, 0.1f, 0.9f);
+        }
+        else
+        {
+            DtUtils.DistancePtSegSqr2D(fromRecast, left, right, out var closestT);
+            t = Math.Clamp(closestT, 0.1f, 0.9f);
+        }
+
+        position = RcVec3f.Lerp(left, right, t).ToSystem();
         return true;
     }
 
