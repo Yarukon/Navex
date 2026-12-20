@@ -11,5 +11,7 @@ public readonly record struct HybridQueryRequest
     AvoidanceConstraint? Avoidance            = null,
     uint                 ActiveConditionMask  = 0,
     bool                 AllowDive            = true,
-    bool?                StartInDive          = null
+    bool?                StartInDive          = null,
+    bool                 AllowGroundFallback  = true,
+    bool?                StartInFlight        = null
 );

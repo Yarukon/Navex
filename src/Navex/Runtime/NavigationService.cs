@@ -383,14 +383,34 @@ public sealed class NavigationService : IDisposable
     )
     {
         var resolvedTol = MathF.Max(0f, tolerance);
-        var startInDive = Vector3.DistanceSquared(from, worldState.ReferencePosition) <= 4f ?
+        var nearPlayer  = Vector3.DistanceSquared(from, worldState.ReferencePosition) <= 4f;
+        var startInDive = nearPlayer ?
                               gameControl.IsDiving() :
                               (bool?)null;
+        var startInFlight = nearPlayer ?
+                                gameControl.IsFlying() :
+                                (bool?)null;
 
         return mode switch
         {
             NavigationPlanMode.Ground => PlanGroundAsync(new(from, to, resolvedTol), cancel),
-            NavigationPlanMode.Flight => PlanFlightAsync(new(from, to, resolvedTol), cancel),
+            NavigationPlanMode.Flight => PlanHybridAsync
+            (
+                new
+                (
+                    from,
+                    to,
+                    true,
+                    resolvedTol,
+                    null,
+                    0,
+                    gameControl.IsDiveUnlocked(),
+                    startInDive,
+                    false,
+                    startInFlight
+                ),
+                cancel
+            ),
             _ => PlanHybridAsync
             (
                 new
@@ -402,7 +422,9 @@ public sealed class NavigationService : IDisposable
                     null,
                     0,
                     gameControl.IsDiveUnlocked(),
-                    startInDive
+                    startInDive,
+                    true,
+                    startInFlight
                 ),
                 cancel
             )

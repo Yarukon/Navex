@@ -62,6 +62,14 @@ public sealed class NavigationMoveExecutor
 
     private const float LAND_DESCEND_OFFSET = 1.5f;
 
+    private const float LAND_CONTACT_MAX_DY = 0.65f;
+
+    private const double LAND_STALL_NUDGE_DELAY_SECONDS = 0.45d;
+
+    private const double LAND_STALL_NUDGE_STEP_SECONDS = 0.45d;
+
+    private const float LAND_STALL_NUDGE_RADIUS = 0.65f;
+
     private const float LAND_GROUND_WALK_MAX_DIST_SQ = 6f * 6f;
 
     private const float LAND_GROUND_WALK_MAX_DY = 2.5f;
@@ -111,6 +119,8 @@ public sealed class NavigationMoveExecutor
     private long nextTakeoffAllowedTimestamp;
 
     private long nextDiveTransitionTimestamp;
+
+    private long landContactTimestamp;
 
     private int takeoffFailCount;
 
@@ -295,7 +305,9 @@ public sealed class NavigationMoveExecutor
             null,
             0,
             allowDive,
-            IsDiving
+            IsDiving,
+            true,
+            IsFlying
         );
 
         return StartManagedMovePlan
@@ -498,6 +510,19 @@ public sealed class NavigationMoveExecutor
         NavigationPlanState terminalState
     )
     {
+        if (activePath != null)
+        {
+            var actionText = activeStepIndex < activePath.Steps.Count ?
+                                 activePath.Steps[activeStepIndex].Action.ToString() :
+                                 (activePath.Steps.Count > 0 ?
+                                      activePath.Steps[^1].Action.ToString() :
+                                      "None");
+            log.Debug
+            (
+                $"[NavigationMoveExecutor] 结束移动: State={terminalState}, Step={activeStepIndex}/{activePath.Steps.Count}, Action={actionText}, Flying={IsFlying}, Pos={worldState.ReferencePosition:f2}, Target={activePath.FinalDestination:f2}"
+            );
+        }
+
         var previousPlanID = currentPlanID;
         observedSessionEpoch = dataStore.SessionEpoch;
         CancelPendingRepath();
@@ -511,6 +536,7 @@ public sealed class NavigationMoveExecutor
         previousPosition     = null;
         takeoffGroundY       = null;
         recoveryClimbTargetY = null;
+        landContactTimestamp = 0;
         takeoffFailCount     = 0;
         stuckRetryCount      = 0;
         bestStepDistanceSq   = null;
@@ -623,6 +649,7 @@ public sealed class NavigationMoveExecutor
         previousPosition     = startPos;
         takeoffGroundY       = null;
         recoveryClimbTargetY = null;
+        landContactTimestamp = 0;
         takeoffFailCount     = 0;
         bestStepDistanceSq   = null;
         ResetJumpState();
@@ -649,6 +676,7 @@ public sealed class NavigationMoveExecutor
             activeStepIndex++;
             takeoffGroundY       = null;
             recoveryClimbTargetY = null;
+            landContactTimestamp = 0;
             takeoffFailCount     = 0;
             stuckRetryCount      = 0;
             bestStepDistanceSq   = null;
@@ -691,7 +719,8 @@ public sealed class NavigationMoveExecutor
             NavigationActionKind.Jump       => IsJumpStepReached(step, currentPos, prevPos, tolerance, isFinalStep),
             NavigationActionKind.Teleport   => IsTransferStepReached(step, currentPos, tolerance),
             NavigationActionKind.ClientPath => IsTransferStepReached(step, currentPos, tolerance),
-            _                               => IsGroundStepReached(step, currentPos, prevPos, tolerance, isFinalStep)
+            _                               => !(isFinalStep && IsFlying) &&
+                                               IsGroundStepReached(step, currentPos, prevPos, tolerance, isFinalStep)
         };
     }
 
@@ -802,15 +831,11 @@ public sealed class NavigationMoveExecutor
         bool           isFinalStep
     )
     {
-        if (!IsFlying)
-        {
-            var landTol = MathF.Max(tolerance, 0.35f);
-            return IsHorizontalReached(currentPos, prevPos, step.End, landTol, 1.5f);
-        }
+        if (IsFlying)
+            return false;
 
-        return isFinalStep                                        &&
-               step.Tolerance                                > 0f &&
-               Vector3.DistanceSquared(currentPos, step.End) <= step.Tolerance * step.Tolerance;
+        var landTol = MathF.Max(tolerance, 0.35f);
+        return IsHorizontalReached(currentPos, prevPos, step.End, landTol, 1.5f);
     }
 
     private static bool IsTransferStepReached
@@ -986,8 +1011,7 @@ public sealed class NavigationMoveExecutor
     )
     {
         var verticalControl = step.Action is NavigationActionKind.Fly or NavigationActionKind.Takeoff or NavigationActionKind.DiveMove ||
-                              (step.Action == NavigationActionKind.Land &&
-                               IsFlying);
+                              IsFlying;
 
         var target = ResolveDriveTarget(step, currentPos);
 
@@ -1421,17 +1445,62 @@ public sealed class NavigationMoveExecutor
 
         var target = step.End;
 
-        if (step.Action == NavigationActionKind.Land &&
-            IsFlying)
+        if (IsFlying &&
+            step.Action is NavigationActionKind.Land or NavigationActionKind.Walk)
         {
-            var dx = target.X - currentPos.X;
-            var dz = target.Z - currentPos.Z;
+            var dx      = target.X - currentPos.X;
+            var dz      = target.Z - currentPos.Z;
+            var horizSq = (dx * dx) + (dz * dz);
 
-            if ((dx * dx) + (dz * dz) > 1f)
-                target.Y = MathF.Max(currentPos.Y, target.Y + LAND_APPROACH_ALTITUDE);
+            if (step.Action == NavigationActionKind.Land)
+            {
+                if (horizSq > 1f)
+                {
+                    landContactTimestamp = 0;
+                    target.Y             = MathF.Max(currentPos.Y, target.Y + LAND_APPROACH_ALTITUDE);
+                }
+                else
+                {
+                    if (currentPos.Y <= step.End.Y + LAND_CONTACT_MAX_DY)
+                    {
+                        if (landContactTimestamp == 0)
+                            landContactTimestamp = Stopwatch.GetTimestamp();
+
+                        var dwell = Stopwatch.GetElapsedTime(landContactTimestamp).TotalSeconds;
+
+                        if (dwell >= LAND_STALL_NUDGE_DELAY_SECONDS)
+                        {
+                            var phase = (int)((dwell - LAND_STALL_NUDGE_DELAY_SECONDS) / LAND_STALL_NUDGE_STEP_SECONDS);
+                            var angle = (phase % 8) * (MathF.PI * 0.25f);
+                            return new
+                            (
+                                step.End.X + (MathF.Cos(angle) * LAND_STALL_NUDGE_RADIUS),
+                                step.End.Y - LAND_DESCEND_OFFSET,
+                                step.End.Z + (MathF.Sin(angle) * LAND_STALL_NUDGE_RADIUS)
+                            );
+                        }
+                    }
+                    else
+                        landContactTimestamp = 0;
+
+                    if (horizSq <= 0.25f * 0.25f)
+                        target = new(currentPos.X, target.Y - LAND_DESCEND_OFFSET, currentPos.Z);
+                    else
+                        target.Y -= LAND_DESCEND_OFFSET;
+                }
+            }
             else
-                target.Y -= LAND_DESCEND_OFFSET;
+            {
+                landContactTimestamp = 0;
+
+                if (horizSq <= 0.25f * 0.25f)
+                    target = new(currentPos.X, target.Y - LAND_DESCEND_OFFSET, currentPos.Z);
+                else if (horizSq <= 1f)
+                    target.Y -= LAND_DESCEND_OFFSET;
+            }
         }
+        else
+            landContactTimestamp = 0;
 
         return target;
     }
@@ -1539,7 +1608,9 @@ public sealed class NavigationMoveExecutor
             avoidance,
             0,
             allowDive,
-            IsDiving
+            IsDiving,
+            true,
+            IsFlying
         );
 
         pendingRepathCancelSource = new();

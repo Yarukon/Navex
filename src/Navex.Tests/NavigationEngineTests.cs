@@ -7,6 +7,7 @@ using Navex.Core.Build.Models;
 using Navex.Core.Data;
 using Navex.Core.Geometry;
 using Navex.Core.Navigation.Enums;
+using Navex.Core.Plan;
 using Navex.Core.Query.Flight;
 using Navex.Core.Query.Ground;
 using Navex.Core.Query.Hybrid;
@@ -600,6 +601,193 @@ public sealed class NavigationEngineTests
             groundData.Release();
         }
     }
+
+    [Fact]
+    public void HybridPlannerFlightModeAddsTakeoffAndLandForGroundDestination()
+    {
+        var scene      = CreateOpenGround();
+        var groundData = new GroundNavBuilder().Build("test-flight-land", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-flight-land", scene, new());
+
+        try
+        {
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-flight-land", groundData, flightData, LogicalLinkSet.Empty);
+            var from          = new Vector3(-8f, 0.5f, -8f);
+            var to            = new Vector3(8f,  0.5f, 8f);
+
+            var path = hybridPlanner.Plan(navData, new(from, to, true, 0.5f, AllowGroundFallback: false, StartInFlight: false));
+
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Equal(NavigationMode.Flight, path.RequestedMode);
+            Assert.Contains(path.Steps, step => step.Action == NavigationActionKind.Takeoff);
+            Assert.Equal(NavigationActionKind.Land, path.Steps[^1].Action);
+            Assert.InRange(path.FinalDestination.Y, -0.5f, 0.5f);
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void HybridPlannerLandsWhenDestinationIsSlightlyOffGroundMesh()
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, -20f, 20f, -20f, 20f, 0f, 0x2000UL));
+        scene.Meshes.Add("pillar", CreateBoxMesh(MeshType.FileMesh, new(7.5f, 0f, -0.5f), new(8.5f, 2.5f, 0.5f), 0x2000UL));
+
+        var groundData = new GroundNavBuilder().Build("test-flight-offmesh-land", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-flight-offmesh-land", scene, new());
+
+        try
+        {
+            var groundQuery   = new GroundSpatialQuery();
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-flight-offmesh-land", groundData, flightData, LogicalLinkSet.Empty);
+            var from          = new Vector3(-10f, 0.5f, 0f);
+            var to            = new Vector3(8.0f, 0.3f, 0f); // inside pillar footprint, off eroded ground mesh
+
+            Assert.False(groundQuery.IsPointOnMesh(groundData, to, halfExtentY: 1.0f));
+
+            var path = hybridPlanner.Plan(navData, new(from, to, true, 0.5f, AllowGroundFallback: false, StartInFlight: false));
+
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Equal(NavigationActionKind.Land, path.Steps[^1].Action);
+            Assert.InRange(path.FinalDestination.Y, -0.5f, 0.5f);
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void HybridPlannerDoesNotLandForHighAerialDestination()
+    {
+        var scene      = CreateOpenGround();
+        var groundData = new GroundNavBuilder().Build("test-flight-aerial", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-flight-aerial", scene, new());
+
+        try
+        {
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-flight-aerial", groundData, flightData, LogicalLinkSet.Empty);
+            var from          = new Vector3(-8f, 0.5f, 0f);
+            var to            = new Vector3(8f, 12f, 0f);
+
+            var path = hybridPlanner.Plan(navData, new(from, to, true, 0.5f, AllowGroundFallback: false, StartInFlight: false));
+
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.DoesNotContain(path.Steps, step => step.Action == NavigationActionKind.Land);
+            Assert.Equal(NavigationActionKind.Fly, path.Steps[^1].Action);
+            Assert.InRange(path.FinalDestination.Y, 11.5f, 12.5f);
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void HybridPlannerAlreadyFlyingShortDistanceEmitsLandInsteadOfWalk()
+    {
+        var scene      = CreateOpenGround();
+        var groundData = new GroundNavBuilder().Build("test-flight-short-land", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-flight-short-land", scene, new());
+
+        try
+        {
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-flight-short-land", groundData, flightData, LogicalLinkSet.Empty);
+            var from          = new Vector3(0f, 1.5f, 0f);
+            var to            = new Vector3(3f, 0.1f, 0f);
+
+            var path = hybridPlanner.Plan(navData, new(from, to, true, 0.5f, AllowGroundFallback: true, StartInFlight: true));
+
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Equal(NavigationMode.Flight, path.RequestedMode);
+            Assert.DoesNotContain(path.Steps, step => step.Action == NavigationActionKind.Takeoff);
+            Assert.DoesNotContain(path.Steps, step => step.Action == NavigationActionKind.Walk);
+            Assert.Equal(NavigationActionKind.Land, path.Steps[^1].Action);
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void HybridPlannerUnderRoofDestinationLandsOutsideAndWalksInside()
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, -20f, 20f, -20f, 20f, 0f, 0x2000UL));
+        scene.Meshes.Add("roof", CreateBoxMesh(MeshType.FileMesh, new(-4f, 1.8f, -4f), new(4f, 2.5f, 4f), 0x2000UL));
+
+        var groundData = new GroundNavBuilder().Build("test-flight-under-roof", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-flight-under-roof", scene, new());
+
+        try
+        {
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-flight-under-roof", groundData, flightData, LogicalLinkSet.Empty);
+            var from          = new Vector3(-15f, 0.5f, 0f);
+            var to            = new Vector3(0f, 0.1f, 0f);
+
+            var path = hybridPlanner.Plan(navData, new(from, to, true, 0.5f, AllowGroundFallback: true, StartInFlight: false));
+
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Equal(NavigationMode.Flight, path.RequestedMode);
+            Assert.Contains(path.Steps, step => step.Action == NavigationActionKind.Land);
+            Assert.Equal(NavigationActionKind.Walk, path.Steps[^1].Action);
+            Assert.InRange(path.FinalDestination.Y, -0.5f, 0.5f);
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void HybridPlannerLandsOnThinElevatedPlatformOffMeshTarget()
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, -20f, 20f, -20f, 20f, 0f, 0x2000UL));
+        scene.Meshes.Add("deck",   CreateQuadMesh(MeshType.FileMesh, -6f,  6f,  -6f,  6f,  6f, 0x2000UL));
+
+        var groundData = new GroundNavBuilder().Build("test-flight-thin-deck", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-flight-thin-deck", scene, new());
+
+        try
+        {
+            var groundQuery   = new GroundSpatialQuery();
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-flight-thin-deck", groundData, flightData, LogicalLinkSet.Empty);
+            var from          = new Vector3(-15f, 10f, 0f);
+            var to            = new Vector3(5.85f, 6.2f, 0f);
+
+            Assert.False(groundQuery.IsPointOnMesh(groundData, to, halfExtentY: 1.0f));
+
+            var path = hybridPlanner.Plan(navData, new(from, to, true, 0.5f, AllowGroundFallback: false, StartInFlight: true));
+
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Equal(NavigationActionKind.Land, path.Steps[^1].Action);
+            Assert.InRange(path.FinalDestination.Y, 5.5f, 6.5f);
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    private static HybridPlanner CreateHybridPlanner() =>
+        new
+        (
+            new GroundPlanner(),
+            new FlightPlanner(),
+            new GroundSpatialQuery(),
+            new FlightSpatialQuery()
+        );
 
     private static Mesh CreateDownwardQuadMesh
     (

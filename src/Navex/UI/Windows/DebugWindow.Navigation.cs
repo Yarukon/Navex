@@ -3,6 +3,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using Navex.Core.Navigation.Enums;
 using Navex.Core.Plan;
 using Navex.Movement;
 using Navex.Runtime;
@@ -217,7 +218,20 @@ internal sealed partial class DebugWindow
                 ImGui.SameLine();
 
                 if (ImGui.Button("移动到目标"))
-                    moveExecutor.MoveTo(sandboxTarget, sandboxPreferFlight, sandboxTolerance);
+                {
+                    switch (sandboxMode)
+                    {
+                        case SandboxPlanMode.GroundOnly:
+                            moveExecutor.MoveTo(sandboxTarget, NavigationPlanMode.Ground, sandboxTolerance);
+                            break;
+                        case SandboxPlanMode.FlightOnly:
+                            moveExecutor.MoveTo(sandboxTarget, NavigationPlanMode.Flight, sandboxTolerance);
+                            break;
+                        default:
+                            moveExecutor.MoveTo(sandboxTarget, sandboxPreferFlight, sandboxTolerance);
+                            break;
+                    }
+                }
 
                 ImGui.SameLine();
 
@@ -307,7 +321,7 @@ internal sealed partial class DebugWindow
         var task = mode switch
         {
             SandboxPlanMode.GroundOnly => navigationService.PlanGroundAsync(new(start, target, tolerance), token),
-            SandboxPlanMode.FlightOnly => navigationService.PlanFlightAsync(new(start, target, tolerance), token),
+            SandboxPlanMode.FlightOnly => navigationService.PlanAsync(start, target, NavigationPlanMode.Flight, tolerance, token),
             _                          => navigationService.PlanHybridAsync(new(start, target, preferFly, tolerance), token)
         };
 

@@ -14,6 +14,12 @@ public sealed unsafe class MovementInputHook : IDisposable
 {
     private const float FULL_TURN_INPUT_ANGLE = MathF.PI / 4;
 
+    private const float NATIVE_VERTICAL_INPUT = MathF.PI * 0.25f;
+
+    private const float MAX_FLIGHT_PITCH = 1.52f;
+
+    private const float PURE_VERTICAL_HORIZ_SQ = 0.01f;
+
     private const int IS_CAMERA_ORIENTATION_ACTIVE_OFFSET = 0x3F;
 
     private const int TARGET_SYSTEM_LOCK_FLAGS_OFFSET = 0x134;
@@ -315,14 +321,14 @@ public sealed unsafe class MovementInputHook : IDisposable
 
         var horizSq = (localDir.X * localDir.X) + (localDir.Z * localDir.Z);
 
-        if (horizSq < 1e-8f)
+        if (horizSq < PURE_VERTICAL_HORIZ_SQ)
         {
-            result->Forward = 1f;
-            result->Left    = 0f;
-            result->Up      = 0f;
-            result->PitchOverride = localDir.Y >= 0f ?
-                                        -(MathF.PI * 0.5f) :
-                                        MathF.PI * 0.5f;
+            result->Forward       = 0f;
+            result->Left          = 0f;
+            result->Up            = localDir.Y >= 0f ?
+                                        NATIVE_VERTICAL_INPUT :
+                                        -NATIVE_VERTICAL_INPUT;
+            result->PitchOverride = 0f;
             return;
         }
 
@@ -345,6 +351,8 @@ public sealed unsafe class MovementInputHook : IDisposable
         var pitch = forward > 0f ?
                         MathF.Atan2(-localDir.Y, localDir.Z) :
                         MathF.Atan2(localDir.Y,  -localDir.Z);
+
+        pitch = Math.Clamp(pitch, -MAX_FLIGHT_PITCH, MAX_FLIGHT_PITCH);
 
         if (MathF.Abs(pitch) < 1e-5f)
             pitch = 1e-5f;
