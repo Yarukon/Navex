@@ -530,12 +530,17 @@ public sealed class NavigationEngineTests
         }
     }
 
-    [Fact]
-    public void GroundNavBuilderBlocksBeveledHandrailSideClimb()
+    [Theory]
+    [InlineData(0f)]
+    [InlineData(-24.28f)]
+    public void GroundNavBuilderBlocksBeveledHandrailSideClimb
+    (
+        float baseY
+    )
     {
         var scene = new BuildScene();
-        scene.Meshes.Add("right-ground", CreateQuadMesh(MeshType.Terrain, 0.5f, 8f, -8f, 8f, 0f, 0x2000UL));
-        scene.Meshes.Add("left-ground", CreateQuadMesh(MeshType.Terrain, -8f, -0.5f, -8f, 8f, -1.5f, 0x2000UL));
+        scene.Meshes.Add("right-ground", CreateQuadMesh(MeshType.Terrain, 0.5f, 8f, -8f, 8f, baseY, 0x2000UL));
+        scene.Meshes.Add("left-ground", CreateQuadMesh(MeshType.Terrain, -8f, -0.5f, -8f, 8f, baseY - 1.5f, 0x2000UL));
 
         const ulong mat = 0x2000UL;
         var flags = CollisionMaterial.GetFlags(mat);
@@ -544,20 +549,20 @@ public sealed class NavigationEngineTests
             Vertices =
             [
                 // Left vertical wall (-0.5, -1.5..0.49)
-                new(-0.50f, -1.50f, -6f), // 0
-                new(-0.50f,  0.49f, -6f), // 1
-                new(-0.50f,  0.49f,  6f), // 2
-                new(-0.50f, -1.50f,  6f), // 3
+                new(-0.50f, baseY - 1.50f, -6f), // 0
+                new(-0.50f, baseY + 0.49f, -6f), // 1
+                new(-0.50f, baseY + 0.49f,  6f), // 2
+                new(-0.50f, baseY - 1.50f,  6f), // 3
                 // Chamfered top profile vertices
-                new(-0.35f,  0.58f, -6f), // 4
-                new(-0.35f,  0.58f,  6f), // 5
-                new( 0.35f,  0.58f, -6f), // 6
-                new( 0.35f,  0.58f,  6f), // 7
-                new( 0.50f,  0.49f, -6f), // 8
-                new( 0.50f,  0.49f,  6f), // 9
+                new(-0.35f, baseY + 0.58f, -6f), // 4
+                new(-0.35f, baseY + 0.58f,  6f), // 5
+                new( 0.35f, baseY + 0.58f, -6f), // 6
+                new( 0.35f, baseY + 0.58f,  6f), // 7
+                new( 0.50f, baseY + 0.49f, -6f), // 8
+                new( 0.50f, baseY + 0.49f,  6f), // 9
                 // Right vertical wall bottom (0.5, 0)
-                new( 0.50f,  0.00f, -6f), // 10
-                new( 0.50f,  0.00f,  6f)  // 11
+                new( 0.50f, baseY + 0.00f, -6f), // 10
+                new( 0.50f, baseY + 0.00f,  6f)  // 11
             ],
             Primitives =
             [
@@ -577,7 +582,7 @@ public sealed class NavigationEngineTests
                 new(8, 9, 11, flags, mat),
                 new(8, 11, 10, flags, mat)
             ],
-            LocalBounds = new(new(-0.5f, -1.5f, -6f), new(0.5f, 0.58f, 6f))
+            LocalBounds = new(new(-0.5f, baseY - 1.5f, -6f), new(0.5f, baseY + 0.58f, 6f))
         };
         var handrail = new Mesh
         {
@@ -593,8 +598,41 @@ public sealed class NavigationEngineTests
         try
         {
             var groundQuery = new GroundSpatialQuery();
-            Assert.False(groundQuery.IsPointOnMesh(groundData, new(0f, 0.58f, 0f), halfExtentY: 0.25f));
-            Assert.True(groundQuery.IsPointOnMesh(groundData, new(3f, 0f, 0f), halfExtentY: 0.5f));
+            Assert.False(groundQuery.IsPointOnMesh(groundData, new(0f, baseY + 0.58f, 0f), halfExtentY: 0.25f));
+            Assert.True(groundQuery.IsPointOnMesh(groundData, new(3f, baseY, 0f), halfExtentY: 0.5f));
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Theory]
+    [InlineData(0f)]
+    [InlineData(-30.77f)]
+    public void GroundNavBuilderKeepsHalfMeterFlatStepConnected
+    (
+        float upperY
+    )
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("upper-platform", CreateBoxMesh(MeshType.FileMesh, new(-8f, upperY - 1.13f, -4f), new(0f, upperY, 4f), 0x7005UL));
+        scene.Meshes.Add("lower-landing",  CreateBoxMesh(MeshType.FileMesh, new(-1.5f, upperY - 1.51f, -4f), new(8f, upperY - 0.50f, 4f), 0x7005UL));
+
+        var groundData = new GroundNavBuilder().Build("test-half-meter-step", scene, new());
+
+        try
+        {
+            var groundQuery   = new GroundSpatialQuery();
+            var groundPlanner = new GroundPlanner();
+            var from          = new Vector3(-3f, upperY + 0.2f, 0f);
+            var to            = new Vector3(3f, upperY - 0.3f, 0f);
+
+            Assert.True(groundQuery.IsConnected(groundData, from, to));
+
+            var path = groundPlanner.Plan(groundData, LogicalLinkSet.Empty, new(from, to));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.NotEmpty(path.Steps);
         }
         finally
         {

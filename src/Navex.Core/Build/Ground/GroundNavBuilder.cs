@@ -20,7 +20,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
 {
     private const float CELL_SIZE = 0.2f;
 
-    private const float CELL_HEIGHT = 0.1f;
+    private const float CELL_HEIGHT = 0.05f;
 
     private const float TILE_WORLD_SIZE = 64f;
 
@@ -36,7 +36,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
 
     private const float DETAIL_SAMPLE_DIST = 6f;
 
-    private const float DETAIL_MAX_SAMPLE_ERROR = 2.5f;
+    private const float DETAIL_MAX_SAMPLE_ERROR = 5f;
 
     private const float DROP_DOWN_MIN_HEIGHT = 0.55f;
 

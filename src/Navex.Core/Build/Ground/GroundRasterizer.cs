@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using DotRecast.Recast;
 using Navex.Core.Build.Enums;
 using Navex.Core.Build.Ground.Enums;
@@ -225,8 +226,7 @@ internal static class GroundRasterizer
                 if (spanMax > by)
                     spanMax = by;
 
-                var spanMinCellIndex = Math.Clamp((int)MathF.Floor(spanMin   * inverseCellHeight), 0,                    RcRecast.RC_SPAN_MAX_HEIGHT);
-                var spanMaxCellIndex = Math.Clamp((int)MathF.Ceiling(spanMax * inverseCellHeight), spanMinCellIndex + 1, RcRecast.RC_SPAN_MAX_HEIGHT);
+                QuantizeSpan(spanMin, spanMax, inverseCellHeight, out var spanMinCellIndex, out var spanMaxCellIndex);
                 AddSpan(heightfield, x0, z0, spanMinCellIndex, spanMaxCellIndex, areaId, walkableClimbVoxels, minSpanGap);
                 return;
             }
@@ -307,8 +307,7 @@ internal static class GroundRasterizer
                 if (spanMax > by)
                     spanMax = by;
 
-                var spanMinCellIndex = Math.Clamp((int)MathF.Floor(spanMin   * inverseCellHeight), 0,                    RcRecast.RC_SPAN_MAX_HEIGHT);
-                var spanMaxCellIndex = Math.Clamp((int)MathF.Ceiling(spanMax * inverseCellHeight), spanMinCellIndex + 1, RcRecast.RC_SPAN_MAX_HEIGHT);
+                QuantizeSpan(spanMin, spanMax, inverseCellHeight, out var spanMinCellIndex, out var spanMaxCellIndex);
 
                 AddSpan(heightfield, x, z, spanMinCellIndex, spanMaxCellIndex, areaId, walkableClimbVoxels, minSpanGap);
             }
@@ -364,6 +363,31 @@ internal static class GroundRasterizer
 
         outVerts1Count = poly1Vert;
         outVerts2Count = poly2Vert;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void QuantizeSpan
+    (
+        float   spanMin,
+        float   spanMax,
+        float   inverseCellHeight,
+        out int spanMinCellIndex,
+        out int spanMaxCellIndex
+    )
+    {
+        var minIndex = Math.Clamp((int)MathF.Floor(spanMin   * inverseCellHeight), 0, RcRecast.RC_SPAN_MAX_HEIGHT);
+        var maxIndex = Math.Clamp((int)MathF.Ceiling(spanMax * inverseCellHeight), 0, RcRecast.RC_SPAN_MAX_HEIGHT);
+
+        if (maxIndex <= minIndex)
+        {
+            if (minIndex > 0)
+                minIndex--;
+            else
+                maxIndex = 1;
+        }
+
+        spanMinCellIndex = minIndex;
+        spanMaxCellIndex = maxIndex;
     }
 
     private static void AddSpan
