@@ -1,3 +1,4 @@
+using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility.Signatures;
 using FFXIVClientStructs.FFXIV.Client.Game;
@@ -76,11 +77,17 @@ public sealed unsafe class GameControlService
     [Signature("40 53 48 83 EC ?? 48 8B D9 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 75 ?? E8")]
     private readonly IsControlMovementBlockedDelegate isControlMovementBlocked = null!;
 
+    private readonly ICondition condition;
+
     public GameControlService
     (
-        IGameInteropProvider gameInteropProvider
-    ) =>
+        IGameInteropProvider gameInteropProvider,
+        ICondition           condition
+    )
+    {
+        this.condition = condition;
         gameInteropProvider.InitializeFromAttributes(this);
+    }
 
     public void ResetAFKTime()
     {
@@ -206,9 +213,11 @@ public sealed unsafe class GameControlService
     }
 
     public bool IsFlying() =>
+        condition[ConditionFlag.InFlight] ||
         GetMovementState() == PlayerMovementState.Flying;
 
     public bool IsDiving() =>
+        condition[ConditionFlag.Diving] ||
         GetMovementState() == PlayerMovementState.Diving;
 
     public bool IsSwimming() =>

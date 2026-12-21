@@ -56,8 +56,6 @@ public sealed class NavigationMoveExecutor
 
     private const float RECOVERY_CLIMB_HEIGHT = 2.5f;
 
-    private const float TAKEOFF_MIN_AIR_CLEARANCE = 0.35f;
-
     private const float LAND_APPROACH_ALTITUDE = 1.5f;
 
     private const float LAND_DESCEND_OFFSET = 1.5f;
@@ -202,11 +200,9 @@ public sealed class NavigationMoveExecutor
     }
 
     private bool IsFlying =>
-        condition[ConditionFlag.InFlight] ||
         gameControl.IsFlying();
 
     private bool IsDiving =>
-        condition[ConditionFlag.Diving] ||
         gameControl.IsDiving();
 
     public void Dispose()
@@ -996,12 +992,23 @@ public sealed class NavigationMoveExecutor
         return step.Action switch
         {
             NavigationActionKind.Takeoff or NavigationActionKind.Fly when !IsFlying => DriveTakeoff(step, currentPos),
+            NavigationActionKind.DiveMove when !IsDiving                            => DriveUnexpectedDiveState(currentPos),
             NavigationActionKind.EnterDive                                          => DriveEnterDive(step, currentPos),
             NavigationActionKind.ExitDive                                           => DriveExitDive(step, currentPos),
             NavigationActionKind.Jump                                               => DriveJumpStep(step, currentPos),
             NavigationActionKind.Teleport or NavigationActionKind.ClientPath        => DriveTransferStep(step, currentPos),
             _                                                                       => DriveMovementStep(step, currentPos)
         };
+    }
+
+    private bool DriveUnexpectedDiveState
+    (
+        Vector3 currentPos
+    )
+    {
+        ResetHooks();
+        TriggerRepath(currentPos, "水下移动阶段已脱离潜水状态", false);
+        return true;
     }
 
     private bool DriveMovementStep
@@ -1326,6 +1333,12 @@ public sealed class NavigationMoveExecutor
     {
         ResetHooks();
 
+        if (IsDiving)
+        {
+            TriggerRepath(currentPos, "飞行或起飞阶段处于潜水状态", false);
+            return true;
+        }
+
         var status = GameControlService.GetFlightAllowedStatus();
 
         if (status == Control.FlightAllowedStatus.NotMounted)
@@ -1365,7 +1378,7 @@ public sealed class NavigationMoveExecutor
 
         var groundY = takeoffGroundY ?? currentPos.Y;
         var hasClearedAir = isSwimming ||
-                            currentPos.Y >= groundY + TAKEOFF_MIN_AIR_CLEARANCE;
+                            currentPos.Y >= groundY + WorldCharacterPhysics.FLIGHT_NORMAL_AIR_CLEARANCE;
 
         if (hasClearedAir &&
             now >= nextTakeoffAllowedTimestamp)
@@ -1541,16 +1554,7 @@ public sealed class NavigationMoveExecutor
         if (elapsedSec < stuckSeconds)
             return;
 
-        stuckRetryCount++;
-
-        if (stuckRetryCount > MAX_STUCK_RETRIES)
-        {
-            log.Warning($"[NavigationMoveExecutor] 连续卡死重算已达上限 ({MAX_STUCK_RETRIES} 次)，停止导航");
-            StopInternal(NavigationPlanState.StuckAborted);
-            return;
-        }
-
-        TriggerRepath(currentPos, $"检测到位移停滞 ({stuckRetryCount}/{MAX_STUCK_RETRIES})", true);
+        TriggerRepath(currentPos, $"检测到位移停滞 ({stuckRetryCount + 1}/{MAX_STUCK_RETRIES})", true);
     }
 
     private void TriggerRepath
@@ -1563,6 +1567,15 @@ public sealed class NavigationMoveExecutor
         if (activePath      == null ||
             pendingPlanTask != null)
             return;
+
+        stuckRetryCount++;
+
+        if (stuckRetryCount > MAX_STUCK_RETRIES)
+        {
+            log.Warning($"[NavigationMoveExecutor] 连续重算已达上限 ({MAX_STUCK_RETRIES} 次)，停止导航: {reason}");
+            StopInternal(NavigationPlanState.StuckAborted);
+            return;
+        }
 
         var target          = activePath.RequestedDestination;
         var tol             = activePath.DestinationTolerance;

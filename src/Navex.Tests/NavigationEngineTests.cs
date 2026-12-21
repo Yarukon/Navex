@@ -641,6 +641,48 @@ public sealed class NavigationEngineTests
     }
 
     [Fact]
+    public void CollisionMaterialAndGroundQuerySupportSwimSurface()
+    {
+        Assert.Equal
+        (
+            PrimitiveFlags.Ignore,
+            CollisionMaterial.GetFlags((ulong)CollisionMaterialFlags.WaterSurface)
+        );
+        Assert.Equal
+        (
+            PrimitiveFlags.Ignore,
+            CollisionMaterial.GetFlags((ulong)(CollisionMaterialFlags.CharacterCollision | CollisionMaterialFlags.WaterSurface))
+        );
+        Assert.Equal
+        (
+            PrimitiveFlags.WaterSurface | PrimitiveFlags.FlyThrough,
+            CollisionMaterial.GetFlags((ulong)(CollisionMaterialFlags.CharacterCollision | CollisionMaterialFlags.SwimSurface))
+        );
+        Assert.Equal
+        (
+            PrimitiveFlags.WaterSurface | PrimitiveFlags.FlyThrough,
+            CollisionMaterial.GetFlags((ulong)(CollisionMaterialFlags.CharacterCollision | CollisionMaterialFlags.DiveEntry))
+        );
+
+        var scene = new BuildScene();
+        scene.Meshes.Add("swim-surface", CreateQuadMesh(MeshType.FileMesh, -10f, 10f, -10f, 10f, 0f, 0x402000UL));
+
+        var groundData = new GroundNavBuilder().Build("test-swim-surface", scene, new());
+
+        try
+        {
+            var groundQuery = new GroundSpatialQuery();
+            var point       = new Vector3(0f, 0f, 0f);
+            Assert.True(groundQuery.IsPointOnMesh(groundData, point, halfExtentY: 1f));
+            Assert.NotNull(groundQuery.FindNearestPoint(groundData, point, new(1f, 1f, 1f)));
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
     public void HybridPlannerFlightModeAddsTakeoffAndLandForGroundDestination()
     {
         var scene      = CreateOpenGround();

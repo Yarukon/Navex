@@ -10,9 +10,9 @@ namespace Navex.Core.Query.Ground;
 
 public sealed class GroundSpatialQuery : IGroundSpatialQuery
 {
-    private static readonly DtQueryDefaultFilter GroundOnlyFilter = new
+    private static readonly DtQueryDefaultFilter GroundAndWaterFilter = new
     (
-        (int)NavmeshPolyFlags.Ground,
+        (int)(NavmeshPolyFlags.Ground | NavmeshPolyFlags.Water),
         (int)NavmeshPolyFlags.Unreachable,
         []
     );
@@ -31,7 +31,7 @@ public sealed class GroundSpatialQuery : IGroundSpatialQuery
         (
             point.ToRecast(),
             halfExtents.ToRecast(),
-            GroundOnlyFilter,
+            GroundAndWaterFilter,
             out var nearestRef,
             out var nearestPt,
             out _
@@ -56,7 +56,7 @@ public sealed class GroundSpatialQuery : IGroundSpatialQuery
         (
             center.ToRecast(),
             new(5f, 10f, 5f),
-            GroundOnlyFilter,
+            GroundAndWaterFilter,
             out var startRef,
             out var startPos,
             out _
@@ -72,7 +72,7 @@ public sealed class GroundSpatialQuery : IGroundSpatialQuery
             startRef,
             startPos,
             MathF.Max(0.1f, maxRadius),
-            GroundOnlyFilter,
+            GroundAndWaterFilter,
             rand,
             out var randomRef,
             out var randomPt
@@ -97,7 +97,7 @@ public sealed class GroundSpatialQuery : IGroundSpatialQuery
         (
             point.ToRecast(),
             new(0.25f, halfExtentY, 0.25f),
-            GroundOnlyFilter,
+            GroundAndWaterFilter,
             out var polyRef,
             out var nearestPt,
             out _
@@ -134,7 +134,7 @@ public sealed class GroundSpatialQuery : IGroundSpatialQuery
         (
             from.ToRecast(),
             searchExtents,
-            GroundOnlyFilter,
+            GroundAndWaterFilter,
             out var fromRef,
             out _,
             out _
@@ -148,7 +148,7 @@ public sealed class GroundSpatialQuery : IGroundSpatialQuery
         (
             to.ToRecast(),
             searchExtents,
-            GroundOnlyFilter,
+            GroundAndWaterFilter,
             out var toRef,
             out _,
             out _
@@ -182,7 +182,7 @@ public sealed class GroundSpatialQuery : IGroundSpatialQuery
         (
             from.ToRecast(),
             searchExtents,
-            GroundOnlyFilter,
+            GroundAndWaterFilter,
             out var fromRef,
             out var startPos,
             out _
@@ -196,7 +196,7 @@ public sealed class GroundSpatialQuery : IGroundSpatialQuery
         (
             to.ToRecast(),
             searchExtents,
-            GroundOnlyFilter,
+            GroundAndWaterFilter,
             out var toRef,
             out var endPos,
             out _
@@ -215,7 +215,7 @@ public sealed class GroundSpatialQuery : IGroundSpatialQuery
             fromRef,
             startPos,
             endPos,
-            GroundOnlyFilter,
+            GroundAndWaterFilter,
             out var t,
             out _,
             path,

@@ -24,6 +24,10 @@ public static class WorldCharacterPhysics
 
     public const float MAX_WALKABLE_SLOPE_DEG = 55.1f;
 
+    public const float FLIGHT_MIN_AIR_CLEARANCE = 0.35f;
+
+    public const float FLIGHT_NORMAL_AIR_CLEARANCE = JUMP_HEIGHT - 0.05f;
+
     public const float FLIGHT_CAPSULE_RADIUS = 0.60f;
 
     public const float FLIGHT_GROUND_CLEARANCE = 0.80f;

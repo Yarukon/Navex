@@ -270,8 +270,9 @@ public sealed class NavigationService : IDisposable
         if (store.Current is not { } navData)
             return null;
 
-        var referencePos    = worldState.ReferencePosition;
-        var isRefUnderwater = navData.Ground?.DiveLayer.IsUnderwater(referencePos) == true;
+        var referencePos = worldState.ReferencePosition;
+        var isRefUnderwater = gameControl.IsDiving() ||
+                              navData.Ground?.DiveLayer.IsUnderwater(referencePos) == true;
         var useFlight = (isRefUnderwater || gameControl.IsFlightZoneAllowed()) &&
                         navData.Flight != null;
 
@@ -313,7 +314,8 @@ public sealed class NavigationService : IDisposable
         if (store.Current is not { } navData)
             return FlagResolveStatus.NavDataNotReady;
 
-        var isRefUnderwater = navData.Ground?.DiveLayer.IsUnderwater(worldState.ReferencePosition) == true;
+        var isRefUnderwater = gameControl.IsDiving() ||
+                              navData.Ground?.DiveLayer.IsUnderwater(worldState.ReferencePosition) == true;
         var useFlight = (isRefUnderwater || (preferFlight && gameControl.IsFlightZoneAllowed())) &&
                         navData.Flight != null;
 

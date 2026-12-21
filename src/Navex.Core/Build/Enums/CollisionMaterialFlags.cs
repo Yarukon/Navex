@@ -8,6 +8,7 @@ public enum CollisionMaterialFlags : ulong
     CharacterCollision     = 0x2000,
     FlightBoundary         = 0x100000,
     Unlandable             = 0x200000,
+    SwimSurface            = 0x400000,
     DiveEntry              = 0x800000,
     DiveExit               = 0x1000000,
     MapRange0              = 0x2000000,

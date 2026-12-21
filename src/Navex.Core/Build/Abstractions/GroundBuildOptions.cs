@@ -2,6 +2,9 @@ namespace Navex.Core.Build.Abstractions;
 
 public sealed record GroundBuildOptions
 {
+    // 地面构建逻辑变更时递增，旧缓存会因签名不匹配自动失效重建
+    public const int BUILD_VERSION = 13;
+
     public bool GenerateUpwardJumpLinks { get; init; } = true;
 
     public bool GenerateDropDownLinks { get; init; } = true;
@@ -16,6 +19,6 @@ public sealed record GroundBuildOptions
         var drop = GenerateDropDownLinks ?
                        '1' :
                        '0';
-        return $"v=12;up={up};drop={drop};";
+        return $"v={BUILD_VERSION};up={up};drop={drop};";
     }
 }
