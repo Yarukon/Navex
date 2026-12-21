@@ -45,8 +45,8 @@ public static class DtOffMeshConnectionTileClassifier
                 tightMax = MathF.Max(tightMax, y);
             }
 
-            min.Y = tightMin;
-            max.Y = tightMax;
+            min.Y = tightMin - config.walkableClimb;
+            max.Y = tightMax + config.walkableClimb;
             return (min, max);
         }
 
@@ -62,8 +62,8 @@ public static class DtOffMeshConnectionTileClassifier
                 tightMax = MathF.Max(tightMax, y);
             }
 
-            min.Y = tightMin;
-            max.Y = tightMax;
+            min.Y = tightMin - config.walkableClimb;
+            max.Y = tightMax + config.walkableClimb;
         }
 
         return (min, max);

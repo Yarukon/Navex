@@ -4,6 +4,8 @@ public static class WorldCharacterPhysics
 {
     public const float MOVE_SPEED = 6f;
 
+    public const float SWIM_SURFACE_MOVE_SPEED = 3.6f;
+
     public const float GRAVITY = 30f;
 
     public const float JUMP_SPEED = 10.4f;
@@ -20,7 +22,7 @@ public static class WorldCharacterPhysics
 
     public const float MAX_CLIMB_HEIGHT = 0.51f;
 
-    public const float MAX_SAFE_JUMP_HEIGHT = 1.50f;
+    public const float MAX_SAFE_JUMP_HEIGHT = 1.60f;
 
     public const float MAX_WALKABLE_SLOPE_DEG = 55.1f;
 

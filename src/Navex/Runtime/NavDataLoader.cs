@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Dalamud.Plugin.Services;
 using Navex.Core.Build.Abstractions;
 using Navex.Core.Build.Ground.Enums;
@@ -125,6 +126,8 @@ public sealed class NavDataLoader
                    !worldState.IsTerritoryFullyLoaded)
                 await Task.Delay(100, cancel);
 
+            var loadStartTicks = Stopwatch.GetTimestamp();
+            var captureStart   = Stopwatch.GetTimestamp();
             var (cacheKey, scene) = await framework.Run
                                     (
                                         () =>
@@ -134,6 +137,7 @@ public sealed class NavDataLoader
                                         },
                                         cancel
                                     );
+            var captureMs = Stopwatch.GetElapsedTime(captureStart).TotalMilliseconds;
 
             var customization   = customizationSource.ResolveForScene(scene);
             var groundOptions   = CreateGroundOptions(scene, customization);
@@ -142,6 +146,7 @@ public sealed class NavDataLoader
             var groundFile      = cacheStore.GetGroundCacheFile(cacheKey);
             var flightSupported = customization.IsFlyingSupported(scene);
 
+            var cacheProbeStart = Stopwatch.GetTimestamp();
             var groundResult = allowCache ?
                                    cacheStore.TryReadGround(groundFile, groundOptions.CustomizationVersion, groundSig, cancel) :
                                    null;
@@ -162,12 +167,15 @@ public sealed class NavDataLoader
                                allowCache ?
                                    cacheStore.TryReadFlight(flightFile!, flightOptions!.CustomizationVersion, flightSig!, cancel) :
                                    null;
+            var cacheProbeMs = Stopwatch.GetElapsedTime(cacheProbeStart).TotalMilliseconds;
 
             if (flightSupported      &&
                 groundResult == null &&
                 flightResult == null)
             {
+                var extractStart   = Stopwatch.GetTimestamp();
                 var extractedScene = ExtractBuildScene(scene, customization, cancel);
+                var extractMs      = Stopwatch.GetElapsedTime(extractStart).TotalMilliseconds;
                 var builtFlightFile = await workerClient.BuildAllAsync
                                       (
                                           cacheKey,
@@ -179,31 +187,43 @@ public sealed class NavDataLoader
                                           {
                                               cancel.ThrowIfCancellationRequested();
                                               cacheStore.MoveToCache(builtGroundFile, groundFile);
+                                              var readStart   = Stopwatch.GetTimestamp();
                                               var builtGround = cacheStore.TryReadGround(groundFile, groundOptions.CustomizationVersion, groundSig, cancel) ??
                                                                 throw new InvalidOperationException("地面缓存写入后读取失败");
+                                              var readBuiltMs = Stopwatch.GetElapsedTime(readStart).TotalMilliseconds;
                                               Volatile.Write(ref isFlightSupported, true);
                                               dataStore.PublishGround(cacheKey, builtGround.Data, links);
                                               Volatile.Write(ref groundProgress, -1f);
                                               Volatile.Write(ref flightProgress, 0f);
-                                              log.Debug($"[NavDataLoader] 地面导航已就绪: {cacheKey}");
+                                              var wallMs = Stopwatch.GetElapsedTime(loadStartTicks).TotalMilliseconds;
+                                              log.Information($"[NavDataLoader] 地面构建就绪: {cacheKey} | Wall={wallMs:F0}ms (Capture={captureMs:F0}, CacheProbe={cacheProbeMs:F0}, Extract={extractMs:F0}, ReadBuilt={readBuiltMs:F0})");
                                           },
                                           p => Volatile.Write(ref flightProgress, (float)p),
                                           cancel
                                       );
 
                 cacheStore.MoveToCache(builtFlightFile, flightFile!);
+                var readFlightStart = Stopwatch.GetTimestamp();
                 flightResult = cacheStore.TryReadFlight(flightFile!, flightOptions!.CustomizationVersion, flightSig!, cancel) ??
                                throw new InvalidOperationException("飞行缓存写入后读取失败");
+                var readFlightMs = Stopwatch.GetElapsedTime(readFlightStart).TotalMilliseconds;
 
                 cancel.ThrowIfCancellationRequested();
                 dataStore.TryAttachFlight(cacheKey, flightResult.Data);
-                log.Debug($"[NavDataLoader] 飞行导航已挂接: {cacheKey}");
+                var flightWallMs = Stopwatch.GetElapsedTime(loadStartTicks).TotalMilliseconds;
+                log.Information($"[NavDataLoader] 飞行构建挂接: {cacheKey} | Wall={flightWallMs:F0}ms (ReadBuilt={readFlightMs:F0})");
                 return;
             }
 
+            var groundBuilt     = groundResult == null;
+            var groundExtractMs = 0d;
+            var groundReadMs    = 0d;
+
             if (groundResult == null)
             {
+                var extractStart   = Stopwatch.GetTimestamp();
                 var extractedScene = ExtractBuildScene(scene, customization, cancel);
+                groundExtractMs    = Stopwatch.GetElapsedTime(extractStart).TotalMilliseconds;
                 var builtFile = await workerClient.BuildGroundAsync
                                 (
                                     cacheKey,
@@ -213,15 +233,24 @@ public sealed class NavDataLoader
                                     cancel
                                 );
                 cacheStore.MoveToCache(builtFile, groundFile);
+                var readStart = Stopwatch.GetTimestamp();
                 groundResult = cacheStore.TryReadGround(groundFile, groundOptions.CustomizationVersion, groundSig, cancel) ??
                                throw new InvalidOperationException("地面缓存写入后读取失败");
+                groundReadMs = Stopwatch.GetElapsedTime(readStart).TotalMilliseconds;
             }
 
             cancel.ThrowIfCancellationRequested();
             Volatile.Write(ref isFlightSupported, flightSupported);
             dataStore.PublishGround(cacheKey, groundResult.Data, links);
             Volatile.Write(ref groundProgress, -1f);
-            log.Debug($"[NavDataLoader] 地面导航已就绪: {cacheKey}");
+
+            if (groundBuilt)
+            {
+                var groundWallMs = Stopwatch.GetElapsedTime(loadStartTicks).TotalMilliseconds;
+                log.Information($"[NavDataLoader] 地面构建就绪: {cacheKey} | Wall={groundWallMs:F0}ms (Capture={captureMs:F0}, CacheProbe={cacheProbeMs:F0}, Extract={groundExtractMs:F0}, ReadBuilt={groundReadMs:F0})");
+            }
+            else
+                log.Debug($"[NavDataLoader] 地面导航已就绪: {cacheKey}");
 
             if (!flightSupported)
             {
@@ -230,6 +259,8 @@ public sealed class NavDataLoader
             }
 
             Volatile.Write(ref flightProgress, 0f);
+            var flightBuilt  = flightResult == null;
+            var flightReadMs = 0d;
 
             if (flightResult == null)
             {
@@ -243,13 +274,22 @@ public sealed class NavDataLoader
                                     cancel
                                 );
                 cacheStore.MoveToCache(builtFile, flightFile!);
+                var readStart = Stopwatch.GetTimestamp();
                 flightResult = cacheStore.TryReadFlight(flightFile!, flightOptions!.CustomizationVersion, flightSig!, cancel) ??
                                throw new InvalidOperationException("飞行缓存写入后读取失败");
+                flightReadMs = Stopwatch.GetElapsedTime(readStart).TotalMilliseconds;
             }
 
             cancel.ThrowIfCancellationRequested();
             dataStore.TryAttachFlight(cacheKey, flightResult.Data);
-            log.Debug($"[NavDataLoader] 飞行导航已挂接: {cacheKey}");
+
+            if (flightBuilt)
+            {
+                var flightWallMs = Stopwatch.GetElapsedTime(loadStartTicks).TotalMilliseconds;
+                log.Information($"[NavDataLoader] 飞行构建挂接: {cacheKey} | Wall={flightWallMs:F0}ms (ReadBuilt={flightReadMs:F0})");
+            }
+            else
+                log.Debug($"[NavDataLoader] 飞行导航已挂接: {cacheKey}");
         }
         catch (OperationCanceledException)
         {

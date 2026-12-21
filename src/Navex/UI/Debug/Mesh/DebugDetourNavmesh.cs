@@ -83,6 +83,64 @@ public class DebugDetourNavmesh
         VisualizeWithClosedList();
     }
 
+    public void DrawOffMeshConnectionsOverlay
+    (
+        float horizontalDistance,
+        float verticalDistance,
+        bool  showDropDown,
+        bool  showUpwardJump,
+        bool  showManual,
+        bool  showShortcut,
+        bool  showTeleport,
+        bool  showClientPath
+    )
+    {
+        var playerPosition = dd.WorldState.ReferencePosition;
+
+        for (var i = 0; i < _perTile.Length; ++i)
+        {
+            var tile = navmesh.GetTile(i);
+            if (tile.data == null || tile.data.header.offMeshConCount <= 0 || tile.data.offMeshCons == null)
+                continue;
+
+            var bmin = tile.data.header.bmin;
+            var bmax = tile.data.header.bmax;
+
+            if (playerPosition.X < bmin.X - horizontalDistance ||
+                playerPosition.X > bmax.X + horizontalDistance ||
+                playerPosition.Z < bmin.Z - horizontalDistance ||
+                playerPosition.Z > bmax.Z + horizontalDistance ||
+                playerPosition.Y < bmin.Y - verticalDistance   ||
+                playerPosition.Y > bmax.Y + verticalDistance)
+                continue;
+
+            for (var j = 0; j < tile.data.header.offMeshConCount; ++j)
+            {
+                ref readonly var con  = ref tile.data.offMeshCons[j];
+                var              area = GetOffMeshArea(tile, in con);
+                var visible = area switch
+                {
+                    NavmeshArea.GeneratedDropDown   => showDropDown,
+                    NavmeshArea.GeneratedUpwardJump => showUpwardJump,
+                    NavmeshArea.ManualOffMesh       => showManual,
+                    NavmeshArea.Shortcut            => showShortcut,
+                    NavmeshArea.Teleport            => showTeleport,
+                    NavmeshArea.ClientPath          => showClientPath,
+                    _                               => true
+                };
+
+                if (!visible)
+                    continue;
+
+                var from = con.pos[0].ToSystem();
+                var to   = con.pos[1].ToSystem();
+
+                if (IsOffMeshConnectionWithinDistance(playerPosition, from, to, horizontalDistance, verticalDistance))
+                    VisualizeOffMeshConnection(tile, in con, false);
+            }
+        }
+    }
+
     public void Draw()
     {
         DrawMesh();
@@ -226,7 +284,33 @@ public class DebugDetourNavmesh
 
                 tree.LeafNode($"链接 ({tile.data.header.maxLinkCount} 个上限)");
                 tree.LeafNode($"包围体 ({tile.data.header.bvNodeCount} 个节点)");
-                tree.LeafNode($"离网链接 ({tile.data.header.offMeshConCount} 个，起始于图元 #{tile.data.header.offMeshBase})");
+                using var noff = tree.Node
+                (
+                    $"离网链接 ({tile.data.header.offMeshConCount} 个，起始于图元 #{tile.data.header.offMeshBase})###offmesh_{i}",
+                    tile.data.header.offMeshConCount == 0
+                );
+
+                if (noff.SelectedOrHovered && tile.data.offMeshCons != null)
+                {
+                    for (var j = 0; j < tile.data.header.offMeshConCount; ++j)
+                        VisualizeOffMeshConnection(tile, in tile.data.offMeshCons[j], false);
+                }
+
+                if (noff.Opened && tile.data.offMeshCons != null)
+                {
+                    for (var j = 0; j < tile.data.header.offMeshConCount; ++j)
+                    {
+                        ref readonly var con   = ref tile.data.offMeshCons[j];
+                        var              area  = GetOffMeshArea(tile, in con);
+                        var              from  = con.pos[0].ToSystem();
+                        var              to    = con.pos[1].ToSystem();
+                        var              bidir = (con.flags & DT_OFFMESH_CON_BIDIR) != 0 ? "双向" : "单向";
+                        var              dy    = to.Y - from.Y;
+
+                        if (tree.LeafNode($"{j}: [{area}] {from:f2} -> {to:f2} (ΔY={dy:+0.00;-0.00;0.00}m, r={con.rad:f2}, {bidir}, poly={con.poly}, uid={con.userId})").SelectedOrHovered)
+                            VisualizeOffMeshConnection(tile, in con, true);
+                    }
+                }
             }
         }
     }
@@ -516,7 +600,15 @@ public class DebugDetourNavmesh
             for (var i = 0; i < poly.vertCount; ++i)
                 dd.DrawWorldPoint(GetVertex(tile, poly.verts[i]), 3, 0xff000000);
         }
-        // TODO: ...
+        else
+        {
+            var offMeshIndex = poly.index - tile.data.header.offMeshBase;
+
+            if (tile.data.offMeshCons != null &&
+                offMeshIndex >= 0             &&
+                offMeshIndex < tile.data.header.offMeshConCount)
+                VisualizeOffMeshConnection(tile, in tile.data.offMeshCons[offMeshIndex], highlight);
+        }
     }
 
     private void VisualizeDetailPolygons
@@ -801,6 +893,103 @@ public class DebugDetourNavmesh
         dd.DrawWorldLine(v1, v2, color, thickness);
         dd.DrawWorldLine(v2, v3, color, thickness);
         dd.DrawWorldLine(v3, v1, color, thickness);
+    }
+
+    private void VisualizeOffMeshConnection
+    (
+        DtMeshTile             tile,
+        in DtOffMeshConnection con,
+        bool                   highlight
+    )
+    {
+        var from          = con.pos[0].ToSystem();
+        var to            = con.pos[1].ToSystem();
+        var bidirectional = (con.flags & DT_OFFMESH_CON_BIDIR) != 0;
+        var area          = GetOffMeshArea(tile, in con);
+        var color         = OffMeshColor(area);
+        var thickness     = highlight ? 4 : 2;
+        var pointRadius   = highlight ? 6 : 4;
+
+        dd.DrawWorldPointFilled(from, pointRadius, color);
+        dd.DrawWorldPointFilled(to,   pointRadius, color);
+
+        if (area is NavmeshArea.GeneratedDropDown or NavmeshArea.GeneratedUpwardJump)
+        {
+            const int segments = 6;
+            var       peakLift = Math.Clamp((MathF.Abs(from.Y - to.Y) * 0.25f) + 0.35f, 0.35f, 1.5f);
+            var       prev     = from;
+            var       firstPt  = to;
+
+            for (var s = 1; s <= segments; ++s)
+            {
+                var t    = s / (float)segments;
+                var curr = Vector3.Lerp(from, to, t) + new Vector3(0f, 4f * t * (1f - t) * peakLift, 0f);
+                dd.DrawWorldLine(prev, curr, color, thickness);
+
+                if (s == 1)
+                    firstPt = curr;
+
+                if (s < segments)
+                    prev = curr;
+            }
+
+            dd.DrawWorldArrowPoint(to, prev, 35, color, thickness);
+
+            if (bidirectional)
+                dd.DrawWorldArrowPoint(from, firstPt, 35, color, thickness);
+        }
+        else
+        {
+            dd.DrawWorldLine(from, to, color, thickness);
+            dd.DrawWorldArrowPoint(to, from, 35, color, thickness);
+
+            if (bidirectional)
+                dd.DrawWorldArrowPoint(from, to, 35, color, thickness);
+        }
+    }
+
+    private static NavmeshArea GetOffMeshArea
+    (
+        DtMeshTile             tile,
+        in DtOffMeshConnection con
+    ) => con.poly >= 0 && con.poly < tile.data.header.polyCount ?
+             (NavmeshArea)tile.data.polys[con.poly].GetArea() :
+             NavmeshArea.Null;
+
+    private static uint OffMeshColor
+    (
+        NavmeshArea area
+    ) => area switch
+    {
+        NavmeshArea.GeneratedDropDown   => 0xFF66E070,
+        NavmeshArea.GeneratedUpwardJump => 0xFFF5B041,
+        NavmeshArea.ManualOffMesh       => 0xFF20A5FA,
+        NavmeshArea.Shortcut            => 0xFF9CBC1A,
+        NavmeshArea.Teleport            => 0xFF4C4CE7,
+        NavmeshArea.ClientPath          => 0xFFD065A0,
+        _                               => 0xFFFFFFFF
+    };
+
+    private static bool IsOffMeshConnectionWithinDistance
+    (
+        Vector3 playerPosition,
+        Vector3 from,
+        Vector3 to,
+        float   maxHorizontalDistance,
+        float   maxVerticalDistance
+    )
+    {
+        var minY = MathF.Min(from.Y, to.Y);
+        var maxY = MathF.Max(from.Y, to.Y);
+
+        if (playerPosition.Y < minY - maxVerticalDistance || playerPosition.Y > maxY + maxVerticalDistance)
+            return false;
+
+        var playerXZ = new Vector2(playerPosition.X, playerPosition.Z);
+        var fromXZ   = new Vector2(from.X,           from.Z);
+        var toXZ     = new Vector2(to.X,             to.Z);
+        var closest  = ClosestPointOnSegmentXZ(playerXZ, fromXZ, toXZ);
+        return Vector2.DistanceSquared(playerXZ, closest) <= maxHorizontalDistance * maxHorizontalDistance;
     }
 
     private void VisualizeVertex

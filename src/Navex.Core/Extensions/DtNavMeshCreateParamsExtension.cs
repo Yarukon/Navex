@@ -16,7 +16,7 @@ internal static class DtNavMeshCreateParamsExtension
         DtNavMeshCreateParams config
     )
     {
-        public void AddOffMeshConnection
+        public bool AddOffMeshConnection
         (
             Vector3                      ptA,
             Vector3                      ptB,
@@ -37,7 +37,7 @@ internal static class DtNavMeshCreateParamsExtension
                     $"[NavmeshBuilder] 离网连接被当前瓦片忽略: 类型 = {kind}, 区域 = {area}, 标记 = {flags}, 起点 = {ptA}, 终点 = {ptB}, " +
                     $"区块范围 = ({config.bmin.X}, {config.bmin.Y}, {config.bmin.Z}) -> ({config.bmax.X}, {config.bmax.Y}, {config.bmax.Z})"
                 );
-                return;
+                return false;
             }
 
             Extend(ref config.offMeshConVerts, 6);
@@ -72,6 +72,8 @@ internal static class DtNavMeshCreateParamsExtension
             Extend(ref config.offMeshConUserID, 1);
             var userIDs = config.offMeshConUserID!;
             userIDs[^1] = userID;
+
+            return true;
         }
     }
 

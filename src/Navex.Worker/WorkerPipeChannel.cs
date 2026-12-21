@@ -79,7 +79,8 @@ internal sealed class WorkerPipeChannel
     (
         BuildTargetKind  completedStage,
         string           outputPath,
-        BuildTargetKind? nextStage
+        BuildTargetKind? nextStage,
+        string?          profileSummary = null
     )
     {
         await writeGate.WaitAsync();
@@ -117,7 +118,7 @@ internal sealed class WorkerPipeChannel
                 (
                     "stage_completed",
                     null,
-                    new(completedStage, outputPath),
+                    new(completedStage, outputPath, profileSummary),
                     null
                 )
             );

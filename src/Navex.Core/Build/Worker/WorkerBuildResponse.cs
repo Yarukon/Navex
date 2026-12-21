@@ -6,5 +6,6 @@ public sealed record WorkerBuildResponse
     string? GroundOutputPath,
     string? FlightOutputPath,
     string? Error,
-    double  DurationMs
+    double  DurationMs,
+    string? ProfileSummary = null
 );

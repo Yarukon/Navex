@@ -45,6 +45,69 @@ public static class WaypointProgressionMath
         return Vector3.Cross(ab, av).Length() / ab.Length();
     }
 
+    public static bool HasPassedJumpLanding
+    (
+        Vector3  currentPosition,
+        Vector3  stepStart,
+        Vector3  stepEnd,
+        Vector3? nextStepEnd,
+        float    maxForwardOvershoot = 4.5f,
+        float    maxLateralError     = 1.5f
+    )
+    {
+        var flatStart = stepStart with { Y = 0f };
+        var flatEnd   = stepEnd with { Y = 0f };
+        var flatCurr  = currentPosition with { Y = 0f };
+        var rel       = flatCurr - flatEnd;
+        var segDir    = flatEnd  - flatStart;
+
+        if (segDir.LengthSquared() > 0.01f)
+        {
+            var dir              = Vector3.Normalize(segDir);
+            var forwardOvershoot = Vector3.Dot(rel, dir);
+            var lateralError     = (rel - (dir * forwardOvershoot)).Length();
+
+            if (forwardOvershoot >= 0f                  &&
+                forwardOvershoot <= maxForwardOvershoot &&
+                lateralError     <= maxLateralError)
+                return true;
+        }
+
+        if (nextStepEnd is { } nextEnd)
+        {
+            var flatNext = nextEnd with { Y = 0f };
+            var nextDir  = flatNext - flatEnd;
+
+            if (nextDir.LengthSquared()                          > 0.01f                         &&
+                Vector3.Dot(rel, nextDir)                        > 0f                            &&
+                rel.Length()                                     <= maxForwardOvershoot + 0.5f   &&
+                DistanceToLineSegment(flatCurr, flatEnd, flatNext) <= maxLateralError + 0.3f)
+                return true;
+        }
+
+        return false;
+    }
+
+    public static bool IsPastStepEndXZ
+    (
+        Vector3 currentPosition,
+        Vector3 stepStart,
+        Vector3 stepEnd,
+        float   leadDistance = 0.25f
+    )
+    {
+        var flatStart = stepStart with { Y = 0f };
+        var flatEnd   = stepEnd with { Y = 0f };
+        var flatCurr  = currentPosition with { Y = 0f };
+        var segDir    = flatEnd - flatStart;
+
+        if (segDir.LengthSquared() <= 0.01f)
+            return false;
+
+        var dir = Vector3.Normalize(segDir);
+        return Vector3.Dot(flatCurr - flatEnd, dir) >= -leadDistance;
+    }
+
     private static int ConsumeTraverseWaypoints
     (
         Vector3                currentPosition,

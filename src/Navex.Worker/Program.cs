@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
@@ -45,16 +46,21 @@ try
 
     var target = ResolveTarget(targetOption, manifest.Target);
 
+    var sceneReadStart = Stopwatch.GetTimestamp();
     BuildScene scene;
 
     await using (var sceneStream = new FileStream(manifest.ScenePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 22, FileOptions.SequentialScan))
     using (var sceneReader = new BinaryReader(sceneStream, Encoding.UTF8, true))
         scene = BuildScene.Read(sceneReader);
 
+    var sceneReadMs = Stopwatch.GetElapsedTime(sceneReadStart).TotalMilliseconds;
+    var sceneStats  = SummarizeScene(scene);
+
     channel.StartProgressLoop();
 
     string? builtGroundPath = null;
     string? builtFlightPath = null;
+    string? profileSummary  = null;
 
     switch (target)
     {
@@ -63,7 +69,7 @@ try
             var       totalSlots       = Math.Max(1, Environment.ProcessorCount);
             using var concurrencySlots = new SemaphoreSlim(totalSlots, totalSlots);
             using var cancelSource     = new CancellationTokenSource();
-            (builtGroundPath, builtFlightPath) = await BuildAllAsync(manifest, scene, channel, totalSlots, concurrencySlots, cancelSource);
+            (builtGroundPath, builtFlightPath, profileSummary) = await BuildAllAsync(manifest, scene, sceneReadMs, sceneStats, channel, totalSlots, concurrencySlots, cancelSource);
             break;
         }
 
@@ -76,17 +82,19 @@ try
             channel.SetActiveStage(BuildTargetKind.Ground);
             channel.SetProgress(BuildTargetKind.Ground, 0d);
             var reporter = new ScaledProgressReporter(channel.SetProgress, BuildTargetKind.Ground, 0d, 0.99d);
-            builtGroundPath = await BuildAndWriteGroundAsync
-                              (
-                                  manifest.CacheKey,
-                                  scene,
-                                  options,
-                                  outputPath,
-                                  reporter,
-                                  0,
-                                  null,
-                                  CancellationToken.None
-                              );
+            string groundProfile;
+            (builtGroundPath, groundProfile) = await BuildAndWriteGroundAsync
+                                               (
+                                                   manifest.CacheKey,
+                                                   scene,
+                                                   options,
+                                                   outputPath,
+                                                   reporter,
+                                                   0,
+                                                   null,
+                                                   CancellationToken.None
+                                               );
+            profileSummary = string.Create(CultureInfo.InvariantCulture, $"SceneRead={sceneReadMs:F0}ms ({sceneStats}) | Ground: {groundProfile}");
             break;
         }
 
@@ -98,17 +106,19 @@ try
 
             channel.SetActiveStage(BuildTargetKind.Flight);
             channel.SetProgress(BuildTargetKind.Flight, 0d);
-            builtFlightPath = await BuildAndWriteFlightAsync
-                              (
-                                  manifest.CacheKey,
-                                  scene,
-                                  options,
-                                  outputPath,
-                                  channel,
-                                  0,
-                                  null,
-                                  CancellationToken.None
-                              );
+            string flightProfile;
+            (builtFlightPath, flightProfile) = await BuildAndWriteFlightAsync
+                                               (
+                                                   manifest.CacheKey,
+                                                   scene,
+                                                   options,
+                                                   outputPath,
+                                                   channel,
+                                                   0,
+                                                   null,
+                                                   CancellationToken.None
+                                               );
+            profileSummary = string.Create(CultureInfo.InvariantCulture, $"SceneRead={sceneReadMs:F0}ms ({sceneStats}) | Flight: {flightProfile}");
             break;
         }
     }
@@ -122,7 +132,7 @@ try
             "final",
             null,
             null,
-            new(true, builtGroundPath, builtFlightPath, null, timer.Elapsed.TotalMilliseconds)
+            new(true, builtGroundPath, builtFlightPath, null, timer.Elapsed.TotalMilliseconds, profileSummary)
         )
     );
     return 0;
@@ -143,10 +153,12 @@ catch (Exception ex)
     return 1;
 }
 
-static async Task<(string GroundPath, string FlightPath)> BuildAllAsync
+static async Task<(string GroundPath, string FlightPath, string ProfileSummary)> BuildAllAsync
 (
     WorkerBuildManifest     manifest,
     BuildScene              scene,
+    double                  sceneReadMs,
+    string                  sceneStats,
     WorkerPipeChannel       channel,
     int                     totalSlots,
     SemaphoreSlim           concurrencySlots,
@@ -174,7 +186,7 @@ static async Task<(string GroundPath, string FlightPath)> BuildAllAsync
         ThreadPool.SetMinThreads(desiredWorkerThreads, minIoThreads);
 
     var flightToken = cancelSource.Token;
-    var flightTaskLazy = new Lazy<Task<string>>
+    var flightTaskLazy = new Lazy<Task<(string OutputPath, string ProfileSummary)>>
     (
         () => Task.Run
         (
@@ -214,23 +226,28 @@ static async Task<(string GroundPath, string FlightPath)> BuildAllAsync
             0.99d
         );
 
-        var builtGroundPath = await BuildAndWriteGroundAsync
-                              (
-                                  manifest.CacheKey,
-                                  scene,
-                                  groundOptions,
-                                  groundOutputPath,
-                                  groundReporter,
-                                  groundMaxConcurrency,
-                                  concurrencySlots,
-                                  flightToken
-                              );
+        var (builtGroundPath, groundProfile) = await BuildAndWriteGroundAsync
+                                               (
+                                                   manifest.CacheKey,
+                                                   scene,
+                                                   groundOptions,
+                                                   groundOutputPath,
+                                                   groundReporter,
+                                                   groundMaxConcurrency,
+                                                   concurrencySlots,
+                                                   flightToken
+                                               );
 
         var flightTask = flightTaskLazy.Value;
-        await channel.CompleteStageAsync(BuildTargetKind.Ground, builtGroundPath, BuildTargetKind.Flight);
+        await channel.CompleteStageAsync(BuildTargetKind.Ground, builtGroundPath, BuildTargetKind.Flight, groundProfile);
 
-        var builtFlightPath = await flightTask;
-        return (builtGroundPath, builtFlightPath);
+        var (builtFlightPath, flightProfile) = await flightTask;
+        var summary = string.Create
+        (
+            CultureInfo.InvariantCulture,
+            $"SceneRead={sceneReadMs:F0}ms ({sceneStats}) | Slots={totalSlots} (GroundMax={groundMaxConcurrency}, FlightStart={flightStartThreshold:P0}) | Flight: {flightProfile}"
+        );
+        return (builtGroundPath, builtFlightPath, summary);
     }
     catch
     {
@@ -252,7 +269,7 @@ static async Task<(string GroundPath, string FlightPath)> BuildAllAsync
     }
 }
 
-static async Task<string> BuildAndWriteGroundAsync
+static async Task<(string OutputPath, string ProfileSummary)> BuildAndWriteGroundAsync
 (
     string                 cacheKey,
     BuildScene             scene,
@@ -270,9 +287,11 @@ static async Task<string> BuildAndWriteGroundAsync
         ConcurrencySlots       = concurrencySlots
     };
     var groundData = groundBuilder.Build(cacheKey, scene, options, reporter, cancel);
+    var encodeMs   = 0d;
 
     try
     {
+        var encodeStart = Stopwatch.GetTimestamp();
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? ".");
         var codec = new GroundNavCodec();
 
@@ -281,16 +300,20 @@ static async Task<string> BuildAndWriteGroundAsync
         codec.Write(writer, groundData);
         writer.Flush();
         await stream.FlushAsync(cancel);
+        encodeMs = Stopwatch.GetElapsedTime(encodeStart).TotalMilliseconds;
     }
     finally
     {
         groundData.Release();
     }
 
-    return outputPath;
+    var fileSizeMB = new FileInfo(outputPath).Length / (1024d * 1024d);
+    var buildText  = groundBuilder.LastBuildProfile?.FormatSummary() ?? "n/a";
+    var summary    = string.Create(CultureInfo.InvariantCulture, $"{buildText} | Encode={encodeMs:F0}ms ({fileSizeMB:F2}MB)");
+    return (outputPath, summary);
 }
 
-static async Task<string> BuildAndWriteFlightAsync
+static async Task<(string OutputPath, string ProfileSummary)> BuildAndWriteFlightAsync
 (
     string             cacheKey,
     BuildScene         scene,
@@ -310,6 +333,7 @@ static async Task<string> BuildAndWriteFlightAsync
     };
     var flightData = flightBuilder.Build(cacheKey, scene, options, reporter, cancel);
 
+    var encodeStart = Stopwatch.GetTimestamp();
     Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? ".");
     var codec = new FlightNavCodec();
 
@@ -318,8 +342,35 @@ static async Task<string> BuildAndWriteFlightAsync
     codec.Write(writer, flightData);
     writer.Flush();
     await stream.FlushAsync(cancel);
+    var encodeMs = Stopwatch.GetElapsedTime(encodeStart).TotalMilliseconds;
 
-    return outputPath;
+    var fileSizeMB = new FileInfo(outputPath).Length / (1024d * 1024d);
+    var buildText  = flightBuilder.LastBuildProfile?.FormatSummary() ?? "n/a";
+    var summary    = string.Create(CultureInfo.InvariantCulture, $"{buildText} | Encode={encodeMs:F0}ms ({fileSizeMB:F2}MB)");
+    return (outputPath, summary);
+}
+
+static string SummarizeScene
+(
+    BuildScene scene
+)
+{
+    var meshCount     = scene.Meshes.Count;
+    var instanceCount = 0;
+    var triCount      = 0L;
+
+    foreach (var mesh in scene.Meshes.Values)
+    {
+        var partTris = 0L;
+
+        foreach (var part in mesh.Parts)
+            partTris += part.Primitives.Count;
+
+        instanceCount += mesh.Instances.Count;
+        triCount      += partTris * mesh.Instances.Count;
+    }
+
+    return string.Create(CultureInfo.InvariantCulture, $"Meshes={meshCount}, Inst={instanceCount}, Tris={triCount}");
 }
 
 static BuildTargetKind ResolveTarget

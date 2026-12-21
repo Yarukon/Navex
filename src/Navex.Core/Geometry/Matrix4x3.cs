@@ -17,6 +17,12 @@ public struct Matrix4x3
 
     public static Matrix4x3 Identity => new(new(1, 0, 0), new(0, 1, 0), new(0, 0, 1), default);
 
+    public readonly bool IsIdentity =>
+        Row0 == Vector3.UnitX &&
+        Row1 == Vector3.UnitY &&
+        Row2 == Vector3.UnitZ &&
+        Row3 == Vector3.Zero;
+
     public Vector3 TransformCoordinate
     (
         Vector3 value

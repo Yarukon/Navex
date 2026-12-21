@@ -167,10 +167,14 @@ public sealed class WorkerBuildClient
     {
         paths.WorkerStateDirectory.Create();
 
-        var buildId      = CreateBuildId(cacheKey);
-        var scenePath    = Path.Combine(paths.WorkerStateDirectory.FullName, $"{buildId}.scene.bin");
-        var manifestPath = Path.Combine(paths.WorkerStateDirectory.FullName, $"{buildId}.manifest.json");
-        var pipeName     = $"navex-worker-{Environment.ProcessId}-{buildId}";
+        var totalStartTicks = Stopwatch.GetTimestamp();
+        var buildId         = CreateBuildId(cacheKey);
+        var scenePath       = Path.Combine(paths.WorkerStateDirectory.FullName, $"{buildId}.scene.bin");
+        var manifestPath    = Path.Combine(paths.WorkerStateDirectory.FullName, $"{buildId}.manifest.json");
+        var pipeName        = $"navex-worker-{Environment.ProcessId}-{buildId}";
+
+        var sceneWriteStart = Stopwatch.GetTimestamp();
+        var sceneSizeBytes  = 0L;
 
         await using (var sceneStream = new FileStream
                          (scenePath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 22, FileOptions.SequentialScan | FileOptions.Asynchronous))
@@ -179,7 +183,11 @@ public sealed class WorkerBuildClient
             scene.Write(sceneWriter);
             sceneWriter.Flush();
             await sceneStream.FlushAsync(cancel);
+            sceneSizeBytes = sceneStream.Length;
         }
+
+        var sceneWriteMs = Stopwatch.GetElapsedTime(sceneWriteStart).TotalMilliseconds;
+        var sceneSizeMB  = sceneSizeBytes / (1024d * 1024d);
 
         var manifest = new WorkerBuildManifest
         (
@@ -194,9 +202,10 @@ public sealed class WorkerBuildClient
 
         await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(manifest, JsonOptions), new UTF8Encoding(false), cancel);
 
-        await using var pipe     = new NamedPipeServerStream(pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
-        using var       process  = StartWorker(pipeName, manifestPath, target);
-        var             exitTask = process.WaitForExitAsync(cancel);
+        var             workerStartTicks = Stopwatch.GetTimestamp();
+        await using var pipe             = new NamedPipeServerStream(pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var       process          = StartWorker(pipeName, manifestPath, target);
+        var             exitTask         = process.WaitForExitAsync(cancel);
 
         try
         {
@@ -210,6 +219,7 @@ public sealed class WorkerBuildClient
             }
 
             await connectTask;
+            var workerStartMs = Stopwatch.GetElapsedTime(workerStartTicks).TotalMilliseconds;
 
             WorkerBuildResponse? response = null;
 
@@ -235,6 +245,9 @@ public sealed class WorkerBuildClient
                                 !File.Exists(message.StageResult.OutputPath))
                                 throw new InvalidOperationException("外置构建未生成地面缓存文件");
 
+                            if (!string.IsNullOrWhiteSpace(message.StageResult.ProfileSummary))
+                                log.Information($"[WorkerBuildClient] Ground 阶段完成: {cacheKey} | {message.StageResult.ProfileSummary}");
+
                             onGroundReady?.Invoke(new(message.StageResult.OutputPath));
                         }
 
@@ -257,7 +270,16 @@ public sealed class WorkerBuildClient
             if (process.ExitCode != 0)
                 throw new InvalidOperationException($"外置构建进程退出码异常: {process.ExitCode}");
 
-            log.Debug($"[WorkerBuildClient] {target} 外置构建完成，耗时 {response.DurationMs:f1} ms");
+            var totalMs = Stopwatch.GetElapsedTime(totalStartTicks).TotalMilliseconds;
+            var profileText = !string.IsNullOrWhiteSpace(response.ProfileSummary) ?
+                                  $" | {response.ProfileSummary}" :
+                                  string.Empty;
+#if DEBUG
+            const string BUILD_CONFIG = "Debug";
+#else
+            const string BUILD_CONFIG = "Release";
+#endif
+            log.Information($"[WorkerBuildClient] {target} 外置构建完成 ({BUILD_CONFIG}): {cacheKey} | Total={totalMs:F0}ms (SceneWrite={sceneWriteMs:F0}ms/{sceneSizeMB:F2}MB, WorkerStart={workerStartMs:F0}ms, Worker={response.DurationMs:F0}ms){profileText}");
             return response;
         }
         finally

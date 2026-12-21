@@ -53,6 +53,16 @@ internal sealed partial class DebugWindow : Window, IDisposable
     private float groundHorizontalDistance = 60f;
     private float groundVerticalDistance   = 15f;
 
+    private bool  showOffMeshLinksOverlay;
+    private float offMeshHorizontalDistance = 80f;
+    private float offMeshVerticalDistance   = 25f;
+    private bool  showOffMeshDropDown       = true;
+    private bool  showOffMeshUpwardJump     = true;
+    private bool  showOffMeshManual         = true;
+    private bool  showOffMeshShortcut       = true;
+    private bool  showOffMeshTeleport       = true;
+    private bool  showOffMeshClientPath     = true;
+
     private bool showLogicalLinksOverlay;
     private bool showLinkDrop       = true;
     private bool showLinkJump       = true;
@@ -81,6 +91,7 @@ internal sealed partial class DebugWindow : Window, IDisposable
 
     public bool HasActiveOverlay =>
         showGroundMeshOverlay    ||
+        showOffMeshLinksOverlay  ||
         showLogicalLinksOverlay  ||
         showFlightNodesOverlay   ||
         showFlightPortalsOverlay ||
@@ -145,6 +156,19 @@ internal sealed partial class DebugWindow : Window, IDisposable
     {
         if (showGroundMeshOverlay)
             detourVisualizer?.DrawPersistentOverlay(groundHorizontalDistance, groundVerticalDistance);
+
+        if (showOffMeshLinksOverlay)
+            detourVisualizer?.DrawOffMeshConnectionsOverlay
+            (
+                offMeshHorizontalDistance,
+                offMeshVerticalDistance,
+                showOffMeshDropDown,
+                showOffMeshUpwardJump,
+                showOffMeshManual,
+                showOffMeshShortcut,
+                showOffMeshTeleport,
+                showOffMeshClientPath
+            );
 
         if (showLogicalLinksOverlay)
             linksVisualizer?.DrawOverlay(showLinkDrop, showLinkJump, showLinkShortcut, showLinkTeleport, showLinkClientPath);
@@ -414,6 +438,29 @@ internal sealed partial class DebugWindow : Window, IDisposable
                 }
 
                 ImGui.Spacing();
+                ImGui.Checkbox("常驻显示离网链接 (Recast Off-Mesh)", ref showOffMeshLinksOverlay);
+
+                if (showOffMeshLinksOverlay)
+                {
+                    using var indent = ImRaii.PushIndent();
+                    ImGui.SetNextItemWidth(220f * scale);
+                    ImGui.SliderFloat("离网水平渲染距离", ref offMeshHorizontalDistance, 10f, 300f, "%.0f m");
+                    ImGui.SetNextItemWidth(220f * scale);
+                    ImGui.SliderFloat("离网垂直渲染距离", ref offMeshVerticalDistance, 5f, 100f, "%.0f m");
+                    ImGui.Checkbox("下落##OffMeshDrop", ref showOffMeshDropDown);
+                    ImGui.SameLine();
+                    ImGui.Checkbox("向上跳##OffMeshJump", ref showOffMeshUpwardJump);
+                    ImGui.SameLine();
+                    ImGui.Checkbox("手工##OffMeshManual", ref showOffMeshManual);
+                    ImGui.SameLine();
+                    ImGui.Checkbox("捷径##OffMeshShort", ref showOffMeshShortcut);
+                    ImGui.SameLine();
+                    ImGui.Checkbox("传送##OffMeshTp", ref showOffMeshTeleport);
+                    ImGui.SameLine();
+                    ImGui.Checkbox("客户端路径##OffMeshCp", ref showOffMeshClientPath);
+                }
+
+                ImGui.Spacing();
                 ImGui.Checkbox("常驻显示逻辑链接 (Links)", ref showLogicalLinksOverlay);
 
                 if (showLogicalLinksOverlay)
@@ -450,6 +497,7 @@ internal sealed partial class DebugWindow : Window, IDisposable
                 if (ImGui.Button("关闭全部常驻图层"))
                 {
                     showGroundMeshOverlay    = false;
+                    showOffMeshLinksOverlay  = false;
                     showLogicalLinksOverlay  = false;
                     showFlightNodesOverlay   = false;
                     showFlightPortalsOverlay = false;

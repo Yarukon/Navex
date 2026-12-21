@@ -507,8 +507,8 @@ public sealed class GroundPlanner : IGroundPlanner
         {
             NavmeshArea.Ground              => 1.0f,
             NavmeshArea.Water               => 3.5f,
-            NavmeshArea.GeneratedDropDown   => 1.25f,
-            NavmeshArea.GeneratedUpwardJump => 1.50f,
+            NavmeshArea.GeneratedDropDown   => 1.15f,
+            NavmeshArea.GeneratedUpwardJump => 1.20f,
             NavmeshArea.Shortcut            => 1.15f,
             _                               => 1.0f
         };
@@ -520,8 +520,8 @@ public sealed class GroundPlanner : IGroundPlanner
         area switch
         {
             NavmeshArea.Water               => 4.0f,
-            NavmeshArea.GeneratedDropDown   => 2.0f,
-            NavmeshArea.GeneratedUpwardJump => 12.0f,
+            NavmeshArea.GeneratedDropDown   => 1.5f,
+            NavmeshArea.GeneratedUpwardJump => 2.0f,
             _                               => 0f
         };
 

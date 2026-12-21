@@ -1,12 +1,15 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using DotRecast.Core;
 using DotRecast.Core.Numerics;
 using DotRecast.Detour;
-using DotRecast.Detour.Extras.Jumplink;
 using DotRecast.Recast;
 using Navex.Core.Build.Abstractions;
+using Navex.Core.Build.Enums;
 using Navex.Core.Build.Ground.Enums;
+using Navex.Core.Build.Models;
 using Navex.Core.Codec;
 using Navex.Core.Data;
 using Navex.Core.Extensions;
@@ -16,17 +19,47 @@ namespace Navex.Core.Build.Ground;
 
 using static DtDetour;
 
+public sealed record GroundBuildProfile
+(
+    double WallMs,
+    double BucketMs,
+    double AddTileMs,
+    double DiveLayerMs,
+    int    NonEmptyTiles,
+    int    TotalJobs,
+    int    TotalPolys,
+    int    TotalDropDownLinks,
+    int    TotalUpwardJumpLinks,
+    double RasterizeCpuMs,
+    double FilterCpuMs,
+    double CompactCpuMs,
+    double RegionsCpuMs,
+    double MeshCpuMs,
+    double DropDownCpuMs,
+    double UpwardJumpCpuMs,
+    double DetourCpuMs,
+    string SlowestTilesSummary
+)
+{
+    public string FormatSummary() =>
+        string.Create
+        (
+            CultureInfo.InvariantCulture,
+            $"Wall={WallMs:F0}ms (Bucket={BucketMs:F0}, AddTile={AddTileMs:F0}, Dive={DiveLayerMs:F0}) | Tiles={NonEmptyTiles} Jobs={TotalJobs} Polys={TotalPolys} Links=D{TotalDropDownLinks}/U{TotalUpwardJumpLinks} | TileCPU(ms): Rast={RasterizeCpuMs:F0}, Filt={FilterCpuMs:F0}, Comp={CompactCpuMs:F0}, Reg={RegionsCpuMs:F0}, Mesh={MeshCpuMs:F0}, Drop={DropDownCpuMs:F0}, Up={UpwardJumpCpuMs:F0}, Detour={DetourCpuMs:F0} | SlowTiles=[{SlowestTilesSummary}]"
+        );
+}
+
 public sealed class GroundNavBuilder : IGroundBuilder
 {
-    private const float CELL_SIZE = 0.2f;
+    private const float CELL_SIZE = 0.25f;
 
     private const float CELL_HEIGHT = 0.05f;
 
     private const float TILE_WORLD_SIZE = 64f;
 
-    private const int REGION_MIN_AREA = 64;
+    private const int REGION_MIN_AREA = 48;
 
-    private const int REGION_MERGE_AREA = 625;
+    private const int REGION_MERGE_AREA = 400;
 
     private const float POLY_MAX_EDGE_LEN = 12f;
 
@@ -38,17 +71,29 @@ public sealed class GroundNavBuilder : IGroundBuilder
 
     private const float DETAIL_MAX_SAMPLE_ERROR = 5f;
 
-    private const float DROP_DOWN_MIN_HEIGHT = 0.55f;
-
-    private const float DROP_DOWN_MAX_HEIGHT = 8f;
-
-    private const float GROUND_TOLERANCE = 0.3f;
+    private readonly record struct TileTimings
+    (
+        int  TileX,
+        int  TileZ,
+        int  Jobs,
+        long TotalTicks,
+        long RasterizeTicks,
+        long FilterTicks,
+        long CompactTicks,
+        long RegionsTicks,
+        long MeshTicks,
+        long DropDownTicks,
+        long UpwardJumpTicks,
+        long DetourTicks,
+        int  PolyCount
+    );
 
     private sealed class TileBuildResult
     (
         DtMeshData? meshData,
         int         dropDownLinks,
-        int         upwardJumpLinks
+        int         upwardJumpLinks,
+        TileTimings timings
     )
     {
         public DtMeshData? MeshData { get; } = meshData;
@@ -56,6 +101,8 @@ public sealed class GroundNavBuilder : IGroundBuilder
         public int DropDownLinks { get; } = dropDownLinks;
 
         public int UpwardJumpLinks { get; } = upwardJumpLinks;
+
+        public TileTimings Timings { get; } = timings;
     }
 
     private sealed class ThreadScratch
@@ -122,6 +169,8 @@ public sealed class GroundNavBuilder : IGroundBuilder
 
     public SemaphoreSlim? ConcurrencySlots { get; init; }
 
+    public GroundBuildProfile? LastBuildProfile { get; private set; }
+
     public GroundNavData Build
     (
         string                  cacheKey,
@@ -134,7 +183,8 @@ public sealed class GroundNavBuilder : IGroundBuilder
         ArgumentNullException.ThrowIfNull(scene);
         ArgumentNullException.ThrowIfNull(options);
 
-        var spec = CreateGridSpec();
+        var buildStartTicks = Stopwatch.GetTimestamp();
+        var spec            = CreateGridSpec();
         var meshParams = new DtNavMeshParams
         {
             orig       = WorldBounds.MinVector.ToRecast(),
@@ -147,11 +197,13 @@ public sealed class GroundNavBuilder : IGroundBuilder
         var navMesh = new DtNavMesh();
         navMesh.Init(meshParams, POLY_MAX_VERTS);
 
-        var tileJobs       = BucketScene(scene, spec);
-        var nonEmptyTiles  = CollectNonEmptyTiles(tileJobs);
-        var totalTiles     = nonEmptyTiles.Count;
-        var builtResults   = new TileBuildResult?[totalTiles];
-        var completedTiles = 0;
+        var bucketStartTicks = Stopwatch.GetTimestamp();
+        var tileJobs         = BucketScene(scene, spec);
+        var nonEmptyTiles    = CollectNonEmptyTiles(tileJobs);
+        var bucketMs         = Stopwatch.GetElapsedTime(bucketStartTicks).TotalMilliseconds;
+        var totalTiles       = nonEmptyTiles.Count;
+        var builtResults     = new TileBuildResult?[totalTiles];
+        var completedTiles   = 0;
 
         progress?.Report(0d);
 
@@ -212,8 +264,20 @@ public sealed class GroundNavBuilder : IGroundBuilder
         else
             progress?.Report(1d);
 
-        var totalDropDown   = 0;
-        var totalUpwardJump = 0;
+        var addTileStartTicks = Stopwatch.GetTimestamp();
+        var totalDropDown     = 0;
+        var totalUpwardJump   = 0;
+        var totalJobs         = 0;
+        var totalPolys        = 0;
+        var rastTicks         = 0L;
+        var filterTicks       = 0L;
+        var compactTicks      = 0L;
+        var regionsTicks      = 0L;
+        var meshTicks         = 0L;
+        var dropDownTicks     = 0L;
+        var upwardJumpTicks   = 0L;
+        var detourTicks       = 0L;
+        var tileTimings       = new List<TileTimings>(totalTiles);
 
         foreach (var built in builtResults)
         {
@@ -223,11 +287,52 @@ public sealed class GroundNavBuilder : IGroundBuilder
             totalDropDown   += built.DropDownLinks;
             totalUpwardJump += built.UpwardJumpLinks;
 
+            var t = built.Timings;
+            totalJobs       += t.Jobs;
+            totalPolys      += t.PolyCount;
+            rastTicks       += t.RasterizeTicks;
+            filterTicks     += t.FilterTicks;
+            compactTicks    += t.CompactTicks;
+            regionsTicks    += t.RegionsTicks;
+            meshTicks       += t.MeshTicks;
+            dropDownTicks   += t.DropDownTicks;
+            upwardJumpTicks += t.UpwardJumpTicks;
+            detourTicks     += t.DetourTicks;
+            tileTimings.Add(t);
+
             if (built.MeshData != null)
                 navMesh.AddTile(built.MeshData, 0, 0, out _);
         }
 
-        var diveLayer = DiveLayerBuilder.Build(scene, cancel);
+        var addTileMs = Stopwatch.GetElapsedTime(addTileStartTicks).TotalMilliseconds;
+
+        var diveStartTicks = Stopwatch.GetTimestamp();
+        var diveLayer      = DiveLayerBuilder.Build(scene, cancel);
+        var diveLayerMs    = Stopwatch.GetElapsedTime(diveStartTicks).TotalMilliseconds;
+        var wallMs         = Stopwatch.GetElapsedTime(buildStartTicks).TotalMilliseconds;
+
+        LastBuildProfile = new
+        (
+            wallMs,
+            bucketMs,
+            addTileMs,
+            diveLayerMs,
+            totalTiles,
+            totalJobs,
+            totalPolys,
+            totalDropDown,
+            totalUpwardJump,
+            TicksToMs(rastTicks),
+            TicksToMs(filterTicks),
+            TicksToMs(compactTicks),
+            TicksToMs(regionsTicks),
+            TicksToMs(meshTicks),
+            TicksToMs(dropDownTicks),
+            TicksToMs(upwardJumpTicks),
+            TicksToMs(detourTicks),
+            FormatSlowestTiles(tileTimings)
+        );
+
         var metadata = new NavDataMetadata
         (
             cacheKey,
@@ -321,7 +426,21 @@ public sealed class GroundNavBuilder : IGroundBuilder
                         spec.TilesPerAxis - 1
                     );
 
-                    var job = new GroundRasterizer.TileJob(part, instance, worldBounds);
+                    var tileSpanCount = (maxX - minX + 1) * (maxZ - minZ + 1);
+                    Vector3[]? pretransformed = null;
+
+                    if (tileSpanCount > 1 && !instance.WorldTransform.IsIdentity)
+                    {
+                        var srcVerts  = part.VertexSpan;
+                        var transform = instance.WorldTransform;
+                        pretransformed = new Vector3[srcVerts.Length];
+
+                        for (var i = 0; i < srcVerts.Length; ++i)
+                            pretransformed[i] = transform.TransformCoordinate(srcVerts[i]);
+                    }
+
+                    var hasWalkableCandidate = HasWalkableCandidate(part, instance, mesh.MeshType);
+                    var job                  = new GroundRasterizer.TileJob(part, instance, mesh.MeshType, worldBounds, pretransformed, hasWalkableCandidate);
 
                     for (var z = minZ; z <= maxZ; ++z)
                     {
@@ -349,11 +468,63 @@ public sealed class GroundNavBuilder : IGroundBuilder
         var nonEmpty = new List<int>();
 
         for (var i = 0; i < buckets.Length; ++i)
-            if (buckets[i] is { Count: > 0 })
+        {
+            var jobs = buckets[i];
+
+            if (jobs is not { Count: > 0 })
+                continue;
+
+            var hasWalkable = false;
+
+            foreach (var job in jobs)
+            {
+                if (job.HasWalkableCandidate)
+                {
+                    hasWalkable = true;
+                    break;
+                }
+            }
+
+            if (hasWalkable)
                 nonEmpty.Add(i);
+        }
 
         nonEmpty.Sort((lhs, rhs) => buckets[rhs]!.Count.CompareTo(buckets[lhs]!.Count));
         return nonEmpty;
+    }
+
+    private static bool HasWalkableCandidate
+    (
+        MeshPart     part,
+        MeshInstance instance,
+        MeshType     meshType
+    )
+    {
+        var blockUnlandable = meshType == MeshType.Terrain;
+        var hasMaterialMask = instance.MaterialMask != 0;
+        var forceClear      = instance.ForceClearPrimFlags;
+        var forceSet        = instance.ForceSetPrimFlags;
+
+        foreach (ref readonly var prim in part.PrimitiveSpan)
+        {
+            var flags = hasMaterialMask ?
+                            instance.GetPrimitiveFlags(prim) :
+                            (prim.Flags & ~forceClear) | forceSet;
+
+            if ((flags & (PrimitiveFlags.Ignore | PrimitiveFlags.VolumeOnly | PrimitiveFlags.ForceUnwalkable)) != 0)
+                continue;
+
+            if (flags.HasFlag(PrimitiveFlags.ForceWalkable) ||
+                flags.HasFlag(PrimitiveFlags.WaterSurface))
+                return true;
+
+            if (blockUnlandable && flags.HasFlag(PrimitiveFlags.Unlandable))
+                continue;
+
+            return true;
+        }
+
+        return false;
     }
 
     private static TileBuildResult BuildTile
@@ -366,7 +537,8 @@ public sealed class GroundNavBuilder : IGroundBuilder
         ThreadScratch                  scratch
     )
     {
-        var telemetry = scratch.Telemetry;
+        var tileStartTicks = Stopwatch.GetTimestamp();
+        var telemetry      = scratch.Telemetry;
         var tileMin = new Vector3
         (
             WorldBounds.MIN + (tileX * spec.TileWorldSize) - spec.BorderSizeWorld,
@@ -393,6 +565,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
             scratch.SpanBuffer
         );
 
+        var t0 = Stopwatch.GetTimestamp();
         GroundRasterizer.RasterizeJobs
         (
             CollectionsMarshal.AsSpan(jobs),
@@ -402,21 +575,38 @@ public sealed class GroundNavBuilder : IGroundBuilder
             spec.WalkableHeightVoxels,
             scratch.EnsureVertexBuffer
         );
+        var t1             = Stopwatch.GetTimestamp();
+        var rasterizeTicks = t1 - t0;
 
         RcFilters.FilterLowHangingWalkableObstacles(telemetry, spec.WalkableClimbVoxels, shf);
         FilterSlopeAwareLedgeSpans(spec.WalkableHeightVoxels, spec.WalkableClimbVoxels, spec.MaxSmoothSlopeStepVoxels, shf);
         RcFilters.FilterWalkableLowHeightSpans(telemetry, spec.WalkableHeightVoxels, shf);
+        var t2          = Stopwatch.GetTimestamp();
+        var filterTicks = t2 - t1;
 
         var chf = RcCompacts.BuildCompactHeightfield(telemetry, spec.WalkableHeightVoxels, spec.WalkableClimbVoxels, shf);
 
         if (chf.spanCount == 0)
-            return new(null, 0, 0);
+        {
+            var compactOnlyTicks = Stopwatch.GetTimestamp() - t2;
+            return new
+            (
+                null,
+                0,
+                0,
+                new(tileX, tileZ, jobs.Count, Stopwatch.GetTimestamp() - tileStartTicks, rasterizeTicks, filterTicks, compactOnlyTicks, 0, 0, 0, 0, 0, 0)
+            );
+        }
 
         RcAreas.ErodeWalkableArea(telemetry, spec.WalkableRadiusVoxels, chf);
-        RcAreas.MedianFilterWalkableArea(telemetry, chf);
+        MedianFilterWalkableArea(chf);
+        var t3           = Stopwatch.GetTimestamp();
+        var compactTicks = t3 - t2;
 
         RcRegions.BuildDistanceField(telemetry, chf);
         RcRegions.BuildRegions(telemetry, chf, REGION_MIN_AREA, REGION_MERGE_AREA, scratch.WatershedWorkspace);
+        var t4           = Stopwatch.GetTimestamp();
+        var regionsTicks = t4 - t3;
 
         const int POLY_MAX_EDGE_LEN_VOXELS = (int)(POLY_MAX_EDGE_LEN / CELL_SIZE);
         var cset = RcContours.BuildContours
@@ -431,7 +621,16 @@ public sealed class GroundNavBuilder : IGroundBuilder
         var pmesh = RcMeshs.BuildPolyMesh(telemetry, cset, POLY_MAX_VERTS);
 
         if (pmesh.npolys == 0)
-            return new(null, 0, 0);
+        {
+            var meshOnlyTicks = Stopwatch.GetTimestamp() - t4;
+            return new
+            (
+                null,
+                0,
+                0,
+                new(tileX, tileZ, jobs.Count, Stopwatch.GetTimestamp() - tileStartTicks, rasterizeTicks, filterTicks, compactTicks, regionsTicks, meshOnlyTicks, 0, 0, 0, 0)
+            );
+        }
 
         for (var i = 0; i < pmesh.npolys; ++i)
         {
@@ -453,6 +652,8 @@ public sealed class GroundNavBuilder : IGroundBuilder
             CELL_SIZE   * DETAIL_SAMPLE_DIST,
             CELL_HEIGHT * DETAIL_MAX_SAMPLE_ERROR
         );
+        var t5        = Stopwatch.GetTimestamp();
+        var meshTicks = t5 - t4;
 
         var createParams = new DtNavMeshCreateParams
         {
@@ -483,42 +684,52 @@ public sealed class GroundNavBuilder : IGroundBuilder
 
         var dropDownCount   = 0;
         var upwardJumpCount = 0;
+        var dropDownTicks   = 0L;
+        var upwardJumpTicks = 0L;
         var acceptedLinks   = new HashSet<LinkDedupeKey>();
 
         if (options.GenerateDropDownLinks)
         {
-            var builderResult   = new RcBuilderResult(tileX, tileZ, shf, chf, cset, pmesh, dmesh, telemetry);
-            var jumpLinkBuilder = new DtJumpLinkBuilder([builderResult]);
-            var cfg = new DtJumpLinkBuilderConfig
-            (
-                CELL_SIZE,
-                CELL_HEIGHT,
-                WorldCharacterPhysics.COLLISION_SPHERE_RADIUS,
-                WorldCharacterPhysics.CHARACTER_HEIGHT,
-                WorldCharacterPhysics.MAX_CLIMB_HEIGHT,
-                GROUND_TOLERANCE,
-                -WorldCharacterPhysics.COLLISION_SPHERE_RADIUS * 0.2f,
-                WorldCharacterPhysics.MOVE_SPEED,
-                WorldCharacterPhysics.MOVE_SPEED,
-                0f,
-                WorldCharacterPhysics.GRAVITY,
-                -DROP_DOWN_MAX_HEIGHT,
-                -DROP_DOWN_MIN_HEIGHT
-            );
-            dropDownCount = AddJumpLinks
-            (
-                createParams,
-                jumpLinkBuilder.Build(cfg, DtJumpLinkType.EDGE_CLIMB_DOWN),
-                NavmeshArea.GeneratedDropDown,
-                NavmeshPolyFlags.GeneratedDropDown,
-                NavmeshOffMeshKind.GeneratedDropDown,
-                acceptedLinks
-            );
+            var linkStart     = Stopwatch.GetTimestamp();
+            var dropDownLinks = DropDownLinkGenerator.Generate(shf, chf);
+
+            foreach (var link in dropDownLinks)
+            {
+                var key = new LinkDedupeKey
+                (
+                    (int)NavmeshOffMeshKind.GeneratedDropDown,
+                    Quantize(link.Start.X),
+                    Quantize(link.Start.Y),
+                    Quantize(link.Start.Z),
+                    Quantize(link.End.X),
+                    Quantize(link.End.Y),
+                    Quantize(link.End.Z)
+                );
+
+                if (!acceptedLinks.Add(key))
+                    continue;
+
+                if (createParams.AddOffMeshConnection
+                    (
+                        link.Start,
+                        link.End,
+                        WorldCharacterPhysics.COLLISION_SPHERE_RADIUS,
+                        false,
+                        0,
+                        NavmeshArea.GeneratedDropDown,
+                        NavmeshPolyFlags.GeneratedDropDown,
+                        NavmeshOffMeshKind.GeneratedDropDown
+                    ))
+                    dropDownCount++;
+            }
+
+            dropDownTicks = Stopwatch.GetTimestamp() - linkStart;
         }
 
         if (options.GenerateUpwardJumpLinks)
         {
-            var upwardLinks = UpwardJumpLinkGenerator.Generate(chf);
+            var linkStart   = Stopwatch.GetTimestamp();
+            var upwardLinks = UpwardJumpLinkGenerator.Generate(shf, chf);
 
             foreach (var link in upwardLinks)
             {
@@ -536,84 +747,94 @@ public sealed class GroundNavBuilder : IGroundBuilder
                 if (!acceptedLinks.Add(key))
                     continue;
 
-                createParams.AddOffMeshConnection
-                (
-                    link.Start,
-                    link.End,
-                    WorldCharacterPhysics.COLLISION_SPHERE_RADIUS,
-                    false,
-                    0,
-                    NavmeshArea.GeneratedUpwardJump,
-                    NavmeshPolyFlags.GeneratedUpwardJump,
-                    NavmeshOffMeshKind.GeneratedUpwardJump
-                );
-                upwardJumpCount++;
+                if (createParams.AddOffMeshConnection
+                    (
+                        link.Start,
+                        link.End,
+                        WorldCharacterPhysics.COLLISION_SPHERE_RADIUS,
+                        false,
+                        0,
+                        NavmeshArea.GeneratedUpwardJump,
+                        NavmeshPolyFlags.GeneratedUpwardJump,
+                        NavmeshOffMeshKind.GeneratedUpwardJump
+                    ))
+                    upwardJumpCount++;
             }
+
+            upwardJumpTicks = Stopwatch.GetTimestamp() - linkStart;
         }
 
-        var meshData = DtNavMeshBuilder.CreateNavMeshData(createParams);
-        return new(meshData, dropDownCount, upwardJumpCount);
+        var detourStart = Stopwatch.GetTimestamp();
+        var meshData    = DtNavMeshBuilder.CreateNavMeshData(createParams);
+        var detourEnd   = Stopwatch.GetTimestamp();
+        var timings = new TileTimings
+        (
+            tileX,
+            tileZ,
+            jobs.Count,
+            detourEnd - tileStartTicks,
+            rasterizeTicks,
+            filterTicks,
+            compactTicks,
+            regionsTicks,
+            meshTicks,
+            dropDownTicks,
+            upwardJumpTicks,
+            detourEnd - detourStart,
+            pmesh.npolys
+        );
+        return new(meshData, dropDownCount, upwardJumpCount, timings);
     }
 
-    private static int AddJumpLinks
+    private static double TicksToMs
     (
-        DtNavMeshCreateParams  createParams,
-        List<DtJumpLink>       links,
-        NavmeshArea            area,
-        NavmeshPolyFlags       flags,
-        NavmeshOffMeshKind     kind,
-        HashSet<LinkDedupeKey> acceptedLinks
+        long ticks
+    ) =>
+        ticks * 1000d / Stopwatch.Frequency;
+
+    private static string FormatSlowestTiles
+    (
+        List<TileTimings> timings
     )
     {
-        var acceptedCount = 0;
+        if (timings.Count == 0)
+            return "none";
 
-        foreach (var link in links)
+        timings.Sort((lhs, rhs) => rhs.TotalTicks.CompareTo(lhs.TotalTicks));
+        var count = Math.Min(3, timings.Count);
+        var parts = new string[count];
+
+        for (var i = 0; i < count; ++i)
         {
-            RcVec3f prev = default;
-
-            for (var i = 0; i < link.startSamples.Length; ++i)
-            {
-                var p = link.startSamples[i].p;
-                var q = link.endSamples[i].p;
-
-                if (i                     != 0 &&
-                    RcVec.Dist2D(prev, p) <= WorldCharacterPhysics.COLLISION_SPHERE_RADIUS)
-                    continue;
-
-                var start                = p.ToSystem();
-                var end                  = q.ToSystem();
-                var delta                = end                 - start;
-                var horizontalDistanceSq = (delta.X * delta.X) + (delta.Z * delta.Z);
-                var verticalDistanceAbs  = MathF.Abs(delta.Y);
-
-                if (horizontalDistanceSq <= WorldCharacterPhysics.COLLISION_SPHERE_RADIUS * WorldCharacterPhysics.COLLISION_SPHERE_RADIUS &&
-                    verticalDistanceAbs  <= WorldCharacterPhysics.MAX_CLIMB_HEIGHT        * 1.25f)
-                    continue;
-
-                if (verticalDistanceAbs > DROP_DOWN_MAX_HEIGHT + WorldCharacterPhysics.CHARACTER_HEIGHT)
-                    continue;
-
-                var key = new LinkDedupeKey
-                (
-                    (int)kind,
-                    Quantize(start.X),
-                    Quantize(start.Y),
-                    Quantize(start.Z),
-                    Quantize(end.X),
-                    Quantize(end.Y),
-                    Quantize(end.Z)
-                );
-
-                if (!acceptedLinks.Add(key))
-                    continue;
-
-                createParams.AddOffMeshConnection(start, end, WorldCharacterPhysics.COLLISION_SPHERE_RADIUS, false, 0, area, flags, kind);
-                prev = p;
-                acceptedCount++;
-            }
+            var t = timings[i];
+            var (topStage, topTicks) = GetDominantStage(t);
+            parts[i] = string.Create
+            (
+                CultureInfo.InvariantCulture,
+                $"({t.TileX},{t.TileZ}) {TicksToMs(t.TotalTicks):F0}ms/j{t.Jobs}/{topStage}={TicksToMs(topTicks):F0}"
+            );
         }
 
-        return acceptedCount;
+        return string.Join("; ", parts);
+    }
+
+    private static (string Stage, long Ticks) GetDominantStage
+    (
+        TileTimings t
+    )
+    {
+        var bestStage = "Rast";
+        var bestTicks = t.RasterizeTicks;
+
+        if (t.FilterTicks     > bestTicks) { bestStage = "Filt";   bestTicks = t.FilterTicks; }
+        if (t.CompactTicks    > bestTicks) { bestStage = "Comp";   bestTicks = t.CompactTicks; }
+        if (t.RegionsTicks    > bestTicks) { bestStage = "Reg";    bestTicks = t.RegionsTicks; }
+        if (t.MeshTicks       > bestTicks) { bestStage = "Mesh";   bestTicks = t.MeshTicks; }
+        if (t.DropDownTicks   > bestTicks) { bestStage = "Drop";   bestTicks = t.DropDownTicks; }
+        if (t.UpwardJumpTicks > bestTicks) { bestStage = "Up";     bestTicks = t.UpwardJumpTicks; }
+        if (t.DetourTicks     > bestTicks) { bestStage = "Detour"; bestTicks = t.DetourTicks; }
+
+        return (bestStage, bestTicks);
     }
 
     private static int Quantize
@@ -621,6 +842,131 @@ public sealed class GroundNavBuilder : IGroundBuilder
         float value
     ) =>
         (int)MathF.Round(value * 4f);
+
+    private static void MedianFilterWalkableArea
+    (
+        RcCompactHeightfield chf
+    )
+    {
+        var spanCount      = chf.spanCount;
+        var srcAreas       = chf.areas;
+        var firstArea      = RcRecast.RC_NULL_AREA;
+        var hasMultiple    = false;
+
+        for (var i = 0; i < spanCount; ++i)
+        {
+            var area = srcAreas[i];
+
+            if (area == RcRecast.RC_NULL_AREA)
+                continue;
+
+            if (firstArea == RcRecast.RC_NULL_AREA)
+                firstArea = area;
+            else if (area != firstArea)
+            {
+                hasMultiple = true;
+                break;
+            }
+        }
+
+        if (!hasMultiple)
+            return;
+
+        var xSize = chf.width;
+        var zSize = chf.height;
+        var cells = chf.cells;
+        var spans = chf.spans;
+        var areas = new int[spanCount];
+        Span<int> neighborAreas = stackalloc int[9];
+
+        for (var z = 0; z < zSize; ++z)
+        {
+            var rowBase = z * xSize;
+
+            for (var x = 0; x < xSize; ++x)
+            {
+                ref readonly var cell         = ref cells[rowBase + x];
+                var              maxSpanIndex = cell.index + cell.count;
+
+                for (var spanIndex = cell.index; spanIndex < maxSpanIndex; ++spanIndex)
+                {
+                    var currentArea = srcAreas[spanIndex];
+
+                    if (currentArea == RcRecast.RC_NULL_AREA)
+                    {
+                        areas[spanIndex] = currentArea;
+                        continue;
+                    }
+
+                    neighborAreas.Fill(currentArea);
+                    ref readonly var span = ref spans[spanIndex];
+
+                    for (var dir = 0; dir < 4; ++dir)
+                    {
+                        var con = RcRecast.GetCon(in span, dir);
+
+                        if (con == RcRecast.RC_NOT_CONNECTED)
+                            continue;
+
+                        var (dx, dz) = dir switch
+                        {
+                            0 => (-1, 0),
+                            1 => (0, 1),
+                            2 => (1, 0),
+                            _ => (0, -1)
+                        };
+                        var aX     = x + dx;
+                        var aZ     = z + dz;
+                        var aIndex = cells[aX + (aZ * xSize)].index + con;
+                        var aArea  = srcAreas[aIndex];
+
+                        if (aArea != RcRecast.RC_NULL_AREA)
+                            neighborAreas[dir * 2] = aArea;
+
+                        ref readonly var aSpan = ref spans[aIndex];
+                        var              dir2  = (dir + 1) & 0x3;
+                        var              con2  = RcRecast.GetCon(in aSpan, dir2);
+
+                        if (con2 != RcRecast.RC_NOT_CONNECTED)
+                        {
+                            var (dx2, dz2) = dir2 switch
+                            {
+                                0 => (-1, 0),
+                                1 => (0, 1),
+                                2 => (1, 0),
+                                _ => (0, -1)
+                            };
+                            var bX     = aX + dx2;
+                            var bZ     = aZ + dz2;
+                            var bIndex = cells[bX + (bZ * xSize)].index + con2;
+                            var bArea  = srcAreas[bIndex];
+
+                            if (bArea != RcRecast.RC_NULL_AREA)
+                                neighborAreas[(dir * 2) + 1] = bArea;
+                        }
+                    }
+
+                    for (var i = 1; i < 9; ++i)
+                    {
+                        var value = neighborAreas[i];
+                        var j     = i - 1;
+
+                        while (j >= 0 && neighborAreas[j] > value)
+                        {
+                            neighborAreas[j + 1] = neighborAreas[j];
+                            j--;
+                        }
+
+                        neighborAreas[j + 1] = value;
+                    }
+
+                    areas[spanIndex] = neighborAreas[4];
+                }
+            }
+        }
+
+        chf.areas = areas;
+    }
 
     private static void FilterSlopeAwareLedgeSpans
     (
@@ -655,12 +1001,21 @@ public sealed class GroundNavBuilder : IGroundBuilder
                 var lowestNeighborFloorDifference   = RcRecast.RC_SPAN_MAX_HEIGHT;
                 var lowestTraversableNeighborFloor  = floor;
                 var highestTraversableNeighborFloor = floor;
-                var maxAbsTraversableDifference     = 0;
 
                 for (var direction = 0; direction < 4; ++direction)
                 {
-                    var neighborX = x + RcRecast.GetDirOffsetX(direction);
-                    var neighborZ = z + RcRecast.GetDirOffsetY(direction);
+                    var neighborX = x + direction switch
+                    {
+                        0 => -1,
+                        2 => 1,
+                        _ => 0
+                    };
+                    var neighborZ = z + direction switch
+                    {
+                        1 => 1,
+                        3 => -1,
+                        _ => 0
+                    };
 
                     if (neighborX < 0      ||
                         neighborZ < 0      ||
@@ -704,7 +1059,6 @@ public sealed class GroundNavBuilder : IGroundBuilder
                         {
                             lowestTraversableNeighborFloor  = Math.Min(lowestTraversableNeighborFloor, neighborFloor);
                             highestTraversableNeighborFloor = Math.Max(highestTraversableNeighborFloor, neighborFloor);
-                            maxAbsTraversableDifference     = Math.Max(maxAbsTraversableDifference, Math.Abs(neighborFloorDifference));
                         }
                         else if (neighborFloorDifference < -walkableClimb)
                             break;
@@ -716,7 +1070,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
 
                 if (lowestNeighborFloorDifference < -walkableClimb ||
                     (highestTraversableNeighborFloor - lowestTraversableNeighborFloor > walkableClimb &&
-                     maxAbsTraversableDifference > maxSmoothSlopeStep))
+                     floor - lowestTraversableNeighborFloor > maxSmoothSlopeStep))
                     span.area = RcRecast.RC_NULL_AREA;
             }
         }
