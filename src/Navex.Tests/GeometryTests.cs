@@ -1,5 +1,6 @@
 using System.Numerics;
 using Navex.Core.Geometry;
+using Navex.Core.Plan;
 
 namespace Navex.Tests;
 
@@ -46,5 +47,43 @@ public sealed class GeometryTests
 
         Assert.Equal(new Vector3(3f, 5f, 7f), result);
         Assert.Equal(new Vector3(1f, 2f, 3f), Matrix4x3.Identity.TransformCoordinate(new Vector3(1f, 2f, 3f)));
+    }
+
+    [Fact]
+    public void AirborneJumpTargetDoesNotSteerIntoFollowingJumpStep()
+    {
+        NavigationStep[] backToBack =
+        [
+            new(NavigationActionKind.Jump, new(0f, 0f, 0f), new(2f, 1f, 0f), 0f),
+            new(NavigationActionKind.Jump, new(2f, 1f, 0f), new(4f, 2f, 0f), 0f)
+        ];
+
+        Assert.True(WaypointProgressionMath.TryResolveAirborneJumpTarget(backToBack, 0, new(1f, 1.2f, 0f), out var target1));
+        Assert.Equal(new Vector3(2f, 1f, 0f), target1);
+        Assert.False(WaypointProgressionMath.TryResolveAirborneJumpTarget(backToBack, 0, new(2.5f, 1.2f, 0f), out _));
+
+        NavigationStep[] spaced =
+        [
+            new(NavigationActionKind.Jump, new(0f, 0f, 0f), new(2f, 1f, 0f), 0f),
+            new(NavigationActionKind.Walk, new(2f, 1f, 0f), new(3f, 1f, 0f), 0f),
+            new(NavigationActionKind.Jump, new(3f, 1f, 0f), new(5f, 2f, 0f), 0f)
+        ];
+
+        Assert.True(WaypointProgressionMath.TryResolveAirborneJumpTarget(spaced, 0, new(2.2f, 1.2f, 0f), out var target2));
+        Assert.Equal(new Vector3(3f, 1f, 0f), target2);
+        Assert.False(WaypointProgressionMath.TryResolveAirborneJumpTarget(spaced, 0, new(3.5f, 1.2f, 0f), out _));
+    }
+
+    [Fact]
+    public void FlatJumpTakeoffZoneAcceptsApproachAndRejectsLateralOrNearEnd()
+    {
+        var start = new Vector3(0f, 0f, 0f);
+        var end   = new Vector3(4f, 0.3f, 0f);
+
+        Assert.True(WaypointProgressionMath.IsWithinFlatJumpTakeoffZone(new(0.5f, 0f, 0.8f), start, end));
+        Assert.True(WaypointProgressionMath.IsWithinFlatJumpTakeoffZone(new(2.0f, 0f, 0.4f), start, end));
+        Assert.False(WaypointProgressionMath.IsWithinFlatJumpTakeoffZone(new(2.0f, 0f, 2.0f), start, end));
+        Assert.False(WaypointProgressionMath.IsWithinFlatJumpTakeoffZone(new(3.6f, 0f, 0.0f), start, end));
+        Assert.False(WaypointProgressionMath.IsWithinFlatJumpTakeoffZone(new(-2.0f, 0f, 0.0f), start, end));
     }
 }

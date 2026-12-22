@@ -46,6 +46,10 @@ public sealed class NavigationMoveExecutor
 
     private const float JUMP_RUN_UP_TIMEOUT_SECONDS = 1.2f;
 
+    private const double JUMP_LAUNCH_GRACE_SECONDS = 0.25d;
+
+    private const int MAX_JUMP_RUN_UPS = 2;
+
     private const float JUMP_ALIGNMENT_MAX_RAD = 35f * (MathF.PI / 180f);
 
     private const int MAX_JUMP_FAILURES = 1;
@@ -83,6 +87,7 @@ public sealed class NavigationMoveExecutor
         None,
         PrepareRunUp,
         RunAndLaunch,
+        LaunchPending,
         Airborne
     }
 
@@ -131,6 +136,10 @@ public sealed class NavigationMoveExecutor
     private Vector3? jumpRunUpTarget;
 
     private long jumpPhaseTimestamp;
+
+    private long jumpLaunchTimestamp;
+
+    private int jumpRunUpCount;
 
     private int jumpFailCount;
 
@@ -711,10 +720,12 @@ public sealed class NavigationMoveExecutor
         var step        = activePath.Steps[stepIndex];
         var isFinalStep = stepIndex == activePath.Steps.Count - 1;
 
-        if (step.Action == NavigationActionKind.Jump &&
-            !IsFlying                                &&
-            !IsDiving                                &&
-            !(gameControl?.IsJumping() ?? false)     &&
+        if (step.Action == NavigationActionKind.Jump   &&
+            stepIndex   == activeStepIndex             &&
+            jumpPhase   == JumpExecutionPhase.Airborne &&
+            !IsFlying                                  &&
+            !IsDiving                                  &&
+            !(gameControl?.IsJumping() ?? false)       &&
             TryResolvePostJumpAdvanceIndex(stepIndex, currentPos, prevPos, out var jumpedIndex))
         {
             nextStepIndex = jumpedIndex;
@@ -1344,6 +1355,7 @@ public sealed class NavigationMoveExecutor
         {
             jumpPhase       = JumpExecutionPhase.Airborne;
             jumpRunUpTarget = null;
+            jumpRunUpCount  = 0;
 
             if (TryResolveAirborneJumpTarget(currentPos, out var airborneTarget))
             {
@@ -1356,6 +1368,17 @@ public sealed class NavigationMoveExecutor
             }
 
             return false;
+        }
+
+        if (jumpPhase == JumpExecutionPhase.LaunchPending)
+        {
+            if (Stopwatch.GetElapsedTime(jumpLaunchTimestamp).TotalSeconds < JUMP_LAUNCH_GRACE_SECONDS)
+            {
+                DriveGroundTo(step.End);
+                return false;
+            }
+
+            jumpPhase = JumpExecutionPhase.None;
         }
 
         if (jumpPhase == JumpExecutionPhase.Airborne)
@@ -1424,6 +1447,10 @@ public sealed class NavigationMoveExecutor
                 toRunUpXZ.LengthSquared() <= 0.35f * 0.35f ||
                 runUpElapsed              >= JUMP_RUN_UP_TIMEOUT_SECONDS)
             {
+                if (runUpElapsed >= JUMP_RUN_UP_TIMEOUT_SECONDS &&
+                    distXZ       < minDist)
+                    jumpRunUpCount = MAX_JUMP_RUN_UPS;
+
                 jumpPhase       = JumpExecutionPhase.RunAndLaunch;
                 jumpRunUpTarget = null;
             }
@@ -1433,14 +1460,14 @@ public sealed class NavigationMoveExecutor
                 return false;
             }
         }
-        else if (distXZ < minDist &&
-                 (jumpPhase    == JumpExecutionPhase.None ||
-                  currentSpeed < baseSpeed * 0.35f))
+        else if (distXZ         < minDist &&
+                 jumpRunUpCount < MAX_JUMP_RUN_UPS)
         {
             var runUpBackDist = Math.Clamp(idealDist + 0.50f, minDist + 0.35f, maxDist);
             jumpRunUpTarget    = new Vector3(step.End.X - (linkDirXZ.X * runUpBackDist), currentPos.Y, step.End.Z - (linkDirXZ.Z * runUpBackDist));
             jumpPhase          = JumpExecutionPhase.PrepareRunUp;
             jumpPhaseTimestamp = Stopwatch.GetTimestamp();
+            jumpRunUpCount++;
             DriveGroundTo(jumpRunUpTarget.Value);
             return false;
         }
@@ -1450,16 +1477,21 @@ public sealed class NavigationMoveExecutor
 
         var now = Stopwatch.GetTimestamp();
 
-        if (distXZ       >= minDist           &&
-            distXZ       <= maxDist           &&
-            currentSpeed >= baseSpeed * 0.65f &&
-            IsAlignedWithDirection(toEndXZ)   &&
-            now >= nextJumpAllowedTimestamp   &&
+        var canNormalLaunch = distXZ       >= minDist           &&
+                              distXZ       <= maxDist           &&
+                              currentSpeed >= baseSpeed * 0.65f;
+        var canCloseRangeFallback = distXZ         < minDist &&
+                                    jumpRunUpCount >= MAX_JUMP_RUN_UPS;
+
+        if ((canNormalLaunch || canCloseRangeFallback) &&
+            IsAlignedWithDirection(toEndXZ)            &&
+            now >= nextJumpAllowedTimestamp            &&
             gameControl.CanJump())
         {
             gameControl.ExecuteJump();
             nextJumpAllowedTimestamp = now + (long)(JUMP_COOLDOWN_SECONDS * Stopwatch.Frequency);
-            jumpPhase                = JumpExecutionPhase.Airborne;
+            jumpPhase                = JumpExecutionPhase.LaunchPending;
+            jumpLaunchTimestamp      = now;
             jumpRunUpTarget          = null;
         }
 
@@ -1505,16 +1537,10 @@ public sealed class NavigationMoveExecutor
             gameControl.IsJumping())
             return;
 
-        var dxStart = step.Start.X - currentPos.X;
-        var dzStart = step.Start.Z - currentPos.Z;
-
-        if ((dxStart * dxStart) + (dzStart * dzStart) > 1.0f * 1.0f)
+        if (!WaypointProgressionMath.IsWithinFlatJumpTakeoffZone(currentPos, step.Start, step.End))
             return;
 
-        var dxEnd = step.End.X - currentPos.X;
-        var dzEnd = step.End.Z - currentPos.Z;
-
-        if ((dxEnd * dxEnd) + (dzEnd * dzEnd) <= 0.75f * 0.75f)
+        if (!IsAlignedWithDirection(new(step.End.X - currentPos.X, 0f, step.End.Z - currentPos.Z)))
             return;
 
         var now = Stopwatch.GetTimestamp();
@@ -1525,15 +1551,18 @@ public sealed class NavigationMoveExecutor
 
         gameControl.ExecuteJump();
         nextJumpAllowedTimestamp = now + (long)(JUMP_COOLDOWN_SECONDS * Stopwatch.Frequency);
-        jumpPhase                = JumpExecutionPhase.Airborne;
+        jumpPhase                = JumpExecutionPhase.LaunchPending;
+        jumpLaunchTimestamp      = now;
     }
 
     private void ResetJumpState()
     {
-        jumpPhase          = JumpExecutionPhase.None;
-        jumpRunUpTarget    = null;
-        jumpPhaseTimestamp = 0;
-        jumpFailCount      = 0;
+        jumpPhase           = JumpExecutionPhase.None;
+        jumpRunUpTarget     = null;
+        jumpPhaseTimestamp  = 0;
+        jumpLaunchTimestamp = 0;
+        jumpRunUpCount      = 0;
+        jumpFailCount       = 0;
     }
 
     private bool DriveTakeoff

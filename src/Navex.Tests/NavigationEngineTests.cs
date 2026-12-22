@@ -1761,6 +1761,175 @@ public sealed class NavigationEngineTests
     }
 
     [Fact]
+    public void GroundPlannerReturnsCompleteStepWhenStartAndDestinationSnapToSamePoint()
+    {
+        var scene      = CreateQuadMesh(MeshType.Terrain, -10f, 10f, -10f, 10f, 0f, 0x2000UL);
+        var buildScene = new BuildScene();
+        buildScene.Meshes.Add("flat", scene);
+        var groundData = new GroundNavBuilder().Build("test-ground-same-snap", buildScene, new());
+
+        try
+        {
+            var planner = new GroundPlanner();
+            var start   = new Vector3(0f, 0.5f, 0f);
+            var end     = new Vector3(0f, 0.0f, 0f);
+
+            var path = planner.Plan(groundData, LogicalLinkSet.Empty, new(start, end, DestinationTolerance: 0f));
+
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.NotEmpty(path.Steps);
+            Assert.Equal(NavigationActionKind.Walk, path.Steps[^1].Action);
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void HybridPlannerYanxiaStyleSmallDiveHoleSurfacesWithAndWithoutFlight()
+    {
+        var scene = new BuildScene();
+        // Seafloor around Y=-55
+        scene.Meshes.Add("seabed", CreateQuadMesh(MeshType.Terrain, 380f, 430f, -320f, -270f, -55f, 0x7007UL));
+        // 28x28m dive shaft: DiveEntry at Y=-0.6, DiveExit at Y=-20.0 (inverted normal like e3f2 0x1202400)
+        scene.Meshes.Add("swim-surface", CreateQuadMesh(MeshType.Terrain, 380f, 430f, -320f, -270f, -0.6f, 0x606400UL));
+        scene.Meshes.Add("dive-entry", CreateQuadMesh(MeshType.Terrain, 388f, 416f, -308f, -280f, -0.6f, 0xA06400UL));
+        scene.Meshes.Add("dive-exit", CreateDownwardQuadMesh(MeshType.Terrain, 388f, 416f, -308f, -280f, -20.0f, 0x1202400UL));
+        // Surrounding solid underwater overhang ring at Y=-20.0 (0x202000)
+        scene.Meshes.Add("ceil-n", CreateQuadMesh(MeshType.Terrain, 380f, 430f, -320f, -308f, -20.0f, 0x202000UL));
+        scene.Meshes.Add("ceil-s", CreateQuadMesh(MeshType.Terrain, 380f, 430f, -280f, -270f, -20.0f, 0x202000UL));
+        scene.Meshes.Add("ceil-w", CreateQuadMesh(MeshType.Terrain, 380f, 388f, -308f, -280f, -20.0f, 0x202000UL));
+        scene.Meshes.Add("ceil-e", CreateQuadMesh(MeshType.Terrain, 416f, 430f, -308f, -280f, -20.0f, 0x202000UL));
+        // Dry shore ground east of the shaft
+        scene.Meshes.Add("shore", CreateQuadMesh(MeshType.Terrain, 418f, 430f, -320f, -270f, -0.3f, 0x7004UL));
+
+        var groundData = new GroundNavBuilder().Build("test-yanxia-dive-hole", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-yanxia-dive-hole", scene, new());
+
+        try
+        {
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-yanxia-dive-hole", groundData, flightData, LogicalLinkSet.Empty);
+            var start         = new Vector3(398.46f, -29.23f, -288.65f);
+            var waterTarget   = new Vector3(406.35f, -0.60f, -281.96f);
+            var shoreTarget   = new Vector3(422.0f, -0.30f, -288.0f);
+
+            // 1. PreferFlight=false to water surface with tol=0 and tol=0.05
+            foreach (var tol in new[] { 0f, 0.05f })
+            {
+                var groundModePath = hybridPlanner.Plan
+                (
+                    navData,
+                    new(start, waterTarget, false, tol, AllowDive: true, StartInDive: true, AllowGroundFallback: true)
+                );
+                Assert.True(groundModePath.Succeeded, $"PreferFlight=false tol={tol} failed: {groundModePath.Status}");
+                Assert.Contains(groundModePath.Steps, step => step.Action == NavigationActionKind.DiveMove);
+                Assert.Contains(groundModePath.Steps, step => step.Action == NavigationActionKind.ExitDive);
+            }
+
+            // 2. PreferFlight=true to water surface
+            var flightModePath = hybridPlanner.Plan
+            (
+                navData,
+                new(start, waterTarget, true, 0.05f, AllowDive: true, StartInDive: true, AllowGroundFallback: true)
+            );
+            Assert.True(flightModePath.Succeeded, $"PreferFlight=true failed: {flightModePath.Status}");
+            Assert.Contains(flightModePath.Steps, step => step.Action == NavigationActionKind.DiveMove);
+            Assert.Contains(flightModePath.Steps, step => step.Action == NavigationActionKind.ExitDive);
+
+            // 3. PreferFlight=false to dry shore outside the 0x202000 overhang ring
+            var shorePath = hybridPlanner.Plan
+            (
+                navData,
+                new(start, shoreTarget, false, 0.05f, AllowDive: true, StartInDive: true, AllowGroundFallback: true)
+            );
+            Assert.True(shorePath.Succeeded, $"Shore path failed: {shorePath.Status}");
+            var exitStep = shorePath.Steps.First(step => step.Action == NavigationActionKind.ExitDive);
+            Assert.True(groundData.DiveLayer.TryGetTransitionAt(exitStep.Start.X, exitStep.Start.Z, out _, out _));
+            Assert.False(flightData.Volume.IsSolidWorld(exitStep.Start));
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void HybridPlannerYanxiaStyleUnderwaterCaveOutsideDiveLayerBounds()
+    {
+        var scene = new BuildScene();
+        // Dive shaft & seafloor matching e3f2
+        scene.Meshes.Add("seabed", CreateQuadMesh(MeshType.Terrain, 355f, 430f, -320f, -270f, -65f, 0x7007UL));
+        scene.Meshes.Add("swim-surface", CreateQuadMesh(MeshType.Terrain, 380f, 430f, -320f, -270f, -0.6f, 0x606400UL));
+        scene.Meshes.Add("dive-entry", CreateQuadMesh(MeshType.Terrain, 388f, 416f, -308f, -280f, -0.6f, 0xA06400UL));
+        scene.Meshes.Add("dive-exit", CreateDownwardQuadMesh(MeshType.Terrain, 388f, 416f, -308f, -280f, -20.0f, 0x1202400UL));
+        // Overhang ceiling around the shaft
+        scene.Meshes.Add("ceil-n", CreateQuadMesh(MeshType.Terrain, 380f, 430f, -320f, -308f, -20.0f, 0x202000UL));
+        scene.Meshes.Add("ceil-s", CreateQuadMesh(MeshType.Terrain, 380f, 430f, -280f, -270f, -20.0f, 0x202000UL));
+        scene.Meshes.Add("ceil-e", CreateQuadMesh(MeshType.Terrain, 416f, 430f, -308f, -280f, -20.0f, 0x202000UL));
+        // Sealed underwater cave tunnel extending west from the shaft (X=[355, 388], Z=[-320, -280], floor=-65, roof=-36, hill above=+5)
+        scene.Meshes.Add("cave-roof", CreateDownwardQuadMesh(MeshType.Terrain, 355f, 388f, -320f, -280f, -36.0f, 0x7004UL));
+        scene.Meshes.Add("cave-hill", CreateQuadMesh(MeshType.Terrain, 355f, 388f, -320f, -280f, 5.0f, 0x7002UL));
+        scene.Meshes.Add("cave-wall-w", CreateBoxMesh(MeshType.Terrain, new(354f, -66f, -321f), new(355f, 6f, -279f), 0x7004UL));
+        scene.Meshes.Add("cave-wall-n", CreateBoxMesh(MeshType.Terrain, new(355f, -66f, -321f), new(431f, 6f, -320f), 0x7004UL));
+        scene.Meshes.Add("cave-wall-s", CreateBoxMesh(MeshType.Terrain, new(355f, -66f, -280f), new(431f, 6f, -279f), 0x7004UL));
+        scene.Meshes.Add("cave-wall-e", CreateBoxMesh(MeshType.Terrain, new(387f, -36f, -321f), new(388f, 6f, -279f), 0x7004UL));
+        scene.Meshes.Add("shaft-wall-e", CreateBoxMesh(MeshType.Terrain, new(416f, -66f, -321f), new(417f, 6f, -279f), 0x7004UL));
+
+        var groundData = new GroundNavBuilder().Build("test-yanxia-dive-cave", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-yanxia-dive-cave", scene, new());
+
+        try
+        {
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-yanxia-dive-cave", groundData, flightData, LogicalLinkSet.Empty);
+            var start         = new Vector3(406.5249f, -24.80011f, -281.86337f);
+            var caveTarget    = new Vector3(365.84177f, -50.164906f, -309.3022f);
+
+            Assert.False(groundData.DiveLayer.IsUnderwater(caveTarget));
+
+            // 1. From inside the dive shaft to the underwater cave (both PreferFlight=true and false)
+            foreach (var preferFlight in new[] { true, false })
+            {
+                var path = hybridPlanner.Plan
+                (
+                    navData,
+                    new(start, caveTarget, preferFlight, 0.25f, AllowDive: true, StartInDive: true, AllowGroundFallback: true)
+                );
+
+                Assert.True(path.Succeeded, $"Shaft->cave PreferFlight={preferFlight} failed: {path.Status}");
+                Assert.NotEmpty(path.Steps);
+                Assert.All(path.Steps, step => Assert.Equal(NavigationActionKind.DiveMove, step.Action));
+            }
+
+            // 2. From above the surface to the underwater cave (PreferFlight=true)
+            var surfaceFlyPath = hybridPlanner.Plan
+            (
+                navData,
+                new(new(400f, 5f, -288f), caveTarget, true, 0.25f, AllowDive: true, StartInDive: false, AllowGroundFallback: true, StartInFlight: true)
+            );
+            Assert.True(surfaceFlyPath.Succeeded, $"Surface(fly)->cave failed: {surfaceFlyPath.Status}");
+            Assert.Contains(surfaceFlyPath.Steps, step => step.Action == NavigationActionKind.EnterDive);
+            Assert.Equal(NavigationActionKind.DiveMove, surfaceFlyPath.Steps[^1].Action);
+
+            // 3. From water surface to the underwater cave (PreferFlight=false)
+            var surfaceSwimPath = hybridPlanner.Plan
+            (
+                navData,
+                new(new(406f, -0.6f, -282f), caveTarget, false, 0.25f, AllowDive: true, StartInDive: false, AllowGroundFallback: true, StartInFlight: false)
+            );
+            Assert.True(surfaceSwimPath.Succeeded, $"Surface(swim)->cave failed: {surfaceSwimPath.Status}");
+            Assert.Contains(surfaceSwimPath.Steps, step => step.Action == NavigationActionKind.EnterDive);
+            Assert.Equal(NavigationActionKind.DiveMove, surfaceSwimPath.Steps[^1].Action);
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
     public void HybridPlannerSeaSurfaceDestinationStaysInFlightWithoutLanding()
     {
         var scene = new BuildScene();

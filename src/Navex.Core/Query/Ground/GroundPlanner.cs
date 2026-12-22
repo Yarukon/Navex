@@ -199,7 +199,12 @@ public sealed class GroundPlanner : IGroundPlanner
         var steps = BuildSteps(mesh, query, startSys, targetPos, trace, request.DestinationTolerance, request.Avoidance, cancel);
 
         if (steps.Count == 0)
-            return NavigationPath.Failed(NavigationMode.Ground, request.Destination, request.DestinationTolerance);
+        {
+            if (reachedGoal)
+                steps.Add(new(NavigationActionKind.Walk, startSys, targetPos, request.DestinationTolerance));
+            else
+                return NavigationPath.Failed(NavigationMode.Ground, request.Destination, request.DestinationTolerance);
+        }
 
         var finalDest = steps[^1].End;
         var status = ResolveStatus

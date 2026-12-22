@@ -132,7 +132,7 @@ public static class WaypointProgressionMath
             var candidate = steps[i];
 
             if (i > activeStepIndex &&
-                candidate.Action is not (NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Jump or NavigationActionKind.Land))
+                candidate.Action is not (NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Land))
                 return false;
 
             lastIdx = i;
@@ -169,7 +169,7 @@ public static class WaypointProgressionMath
         {
             var next = steps[lastIdx + 1];
 
-            if (next.Action is NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Jump or NavigationActionKind.Land)
+            if (next.Action is NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Land)
             {
                 target = next.End;
                 return true;
@@ -177,6 +177,47 @@ public static class WaypointProgressionMath
         }
 
         return false;
+    }
+
+    public static bool IsWithinFlatJumpTakeoffZone
+    (
+        Vector3 currentPosition,
+        Vector3 stepStart,
+        Vector3 stepEnd,
+        float   maxStartRadius  = 1.25f,
+        float   minEndDistance  = 0.75f,
+        float   maxLateralError = 1.25f
+    )
+    {
+        var dxEnd = stepEnd.X - currentPosition.X;
+        var dzEnd = stepEnd.Z - currentPosition.Z;
+
+        if ((dxEnd * dxEnd) + (dzEnd * dzEnd) <= minEndDistance * minEndDistance)
+            return false;
+
+        var dxStart = stepStart.X - currentPosition.X;
+        var dzStart = stepStart.Z - currentPosition.Z;
+
+        if ((dxStart * dxStart) + (dzStart * dzStart) <= maxStartRadius * maxStartRadius)
+            return true;
+
+        var flatStart = stepStart with { Y = 0f };
+        var flatEnd   = stepEnd with { Y = 0f };
+        var flatCurr  = currentPosition with { Y = 0f };
+        var flatSeg   = flatEnd - flatStart;
+        var segLenSq  = flatSeg.LengthSquared();
+
+        if (segLenSq <= 0.01f)
+            return false;
+
+        var t = Vector3.Dot(flatCurr - flatStart, flatSeg) / segLenSq;
+
+        if (t is < -0.25f or > 0.75f)
+            return false;
+
+        var closestXZ    = flatStart + (flatSeg * Math.Clamp(t, 0f, 1f));
+        var lateralError = Vector3.Distance(flatCurr, closestXZ);
+        return lateralError <= maxLateralError;
     }
 
     public static bool IsProgressingAlongGroundSegment
