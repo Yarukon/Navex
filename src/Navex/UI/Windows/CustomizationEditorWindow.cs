@@ -11,6 +11,10 @@ internal sealed class CustomizationEditorWindow : Window
 
     private NavexTheme.ThemeScope? activeTheme;
 
+    public Action? OnOpenDebug { get; set; }
+
+    public Action? OnOpenMain { get; set; }
+
     public CustomizationEditorWindow
     (
         CustomizationEditorView editorView
@@ -18,11 +22,12 @@ internal sealed class CustomizationEditorWindow : Window
         : base("Navex 区域自定义编辑器###Navex.CustomizationEditorWindow")
     {
         this.editorView = editorView;
-        Size            = new(960f, 640f);
+        Flags           = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
+        Size            = new(1180f, 740f);
         SizeCondition   = ImGuiCond.FirstUseEver;
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(680f,           460f),
+            MinimumSize = new Vector2(860f,           540f),
             MaximumSize = new Vector2(float.MaxValue, float.MaxValue)
         };
     }
@@ -31,7 +36,7 @@ internal sealed class CustomizationEditorWindow : Window
         editorView.Update();
 
     public override void PreDraw() =>
-        activeTheme = NavexTheme.PushWindowTheme();
+        activeTheme = NavexTheme.PushWindowTheme(flush: true);
 
     public override void PostDraw()
     {
@@ -40,5 +45,5 @@ internal sealed class CustomizationEditorWindow : Window
     }
 
     public override void Draw() =>
-        editorView.Draw();
+        editorView.Draw(OnOpenDebug, OnOpenMain);
 }

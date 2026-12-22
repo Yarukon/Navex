@@ -25,17 +25,17 @@ internal sealed class MainWindow : Window
     {
         this.settingsView = settingsView;
         Flags             = ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse;
-        Size              = new(720f, 500f);
+        Size              = new(820f, 600f);
         SizeCondition     = ImGuiCond.FirstUseEver;
         SizeConstraints = new WindowSizeConstraints
         {
-            MinimumSize = new Vector2(580f,           380f),
+            MinimumSize = new Vector2(640f,           440f),
             MaximumSize = new Vector2(float.MaxValue, float.MaxValue)
         };
     }
 
     public override void PreDraw() =>
-        activeTheme = NavexTheme.PushWindowTheme();
+        activeTheme = NavexTheme.PushWindowTheme(flush: true);
 
     public override void PostDraw()
     {

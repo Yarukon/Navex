@@ -5,6 +5,7 @@ using Dalamud.Bindings.ImGui;
 using Navex.Core.Build.Ground.Models;
 using Navex.Editor.Draft;
 using Navex.Game;
+using Navex.UI;
 using Shape = Navex.Editor.Draft.DraftSceneColliderInsertionKind;
 
 namespace Navex.Editor.View;
@@ -122,6 +123,23 @@ internal sealed class DraftInspector
             var value    = field.GetValue(target);
             var nullable = Nullable.GetUnderlyingType(field.FieldType);
 
+            if (value is bool boolVal && nullable == null)
+            {
+                if (NavexTheme.DrawToggle("##bool_toggle", title, ref boolVal))
+                {
+                    if (!ImGui.IsAnyItemActive())
+                        document.EndGesture();
+                    document.Edit(field);
+                    field.SetValue(target, boolVal);
+                }
+
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(field.Name);
+
+                ImGui.PopID();
+                continue;
+            }
+
             if (nullable != null)
             {
                 var enabled = value != null;
@@ -208,7 +226,7 @@ internal sealed class DraftInspector
         switch (value)
         {
             case bool toggle:
-                if (ImGui.Checkbox(CONTROL, ref toggle))
+                if (NavexTheme.DrawToggle(CONTROL, toggle ? "启用" : "停用", ref toggle))
                     return toggle;
                 break;
             case int number:

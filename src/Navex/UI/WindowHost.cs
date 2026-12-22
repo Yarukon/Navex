@@ -45,6 +45,9 @@ internal sealed class WindowHost
         mainWindow.OnOpenDebug   = () => IsDebugOpen  = true;
         mainWindow.OnOpenEditor  = () => IsEditorOpen = true;
         debugWindow.OnOpenEditor = () => IsEditorOpen = true;
+        debugWindow.OnOpenMain   = () => IsOpen       = true;
+        editorWindow.OnOpenDebug = () => IsDebugOpen  = true;
+        editorWindow.OnOpenMain  = () => IsOpen       = true;
 
         windowSystem.AddWindow(mainWindow);
         windowSystem.AddWindow(debugWindow);

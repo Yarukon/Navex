@@ -72,6 +72,34 @@ internal readonly struct Localization
 
     public string LanguageLabel => Select("语言", "Language", "言語", "Sprache", "Langue", "語言", "언어");
 
+    public string MoreLanguages => Select("其他语言", "More", "その他", "Weitere", "Autres", "其他語言", "기타 언어");
+
+    public string AutoLoadStrategy => Select("自动加载策略", "Auto-Load", "自動読込", "Autom. Laden", "Chargement auto", "自動載入策略", "자동 로드");
+
+    public string RetentionLimit => Select("保留上限", "Retention Limit", "保持上限", "Aufbewahrung", "Limite de rétention", "保留上限", "보관 상한");
+
+    public string PermanentOption => Select("0 (永久)", "0 (Forever)", "0 (無制限)", "0 (Immer)", "0 (Illimité)", "0 (永久)", "0 (영구)");
+
+    public string CacheActions => Select("缓存操作", "Cache Actions", "キャッシュ操作", "Cache-Aktionen", "Actions du cache", "快取操作", "캐시 작업");
+
+    public string CancelStrategy => Select("取消策略", "Cancel Policy", "キャンセル動作", "Abbruchverhalten", "Annulation", "取消策略", "취소 동작");
+
+    public string ArrivalDistance => Select("到达判定距离 (m)", "Arrival Distance (m)", "到着判定距離 (m)", "Ankunftsabstand (m)", "Distance d'arrivée (m)", "到達判定距離 (m)", "도착 판정 거리 (m)");
+
+    public string StuckSwitch => Select("脱困开关", "Recovery", "復帰処理", "Befreiung", "Déblocage", "脫困開關", "끼임 해제");
+
+    public string StuckThreshold => Select("触发阈值 (s)", "Trigger Threshold (s)", "判定しきい値 (s)", "Schwellenwert (s)", "Seuil de déclenchement (s)", "觸發閾值 (s)", "감지 임계값 (s)");
+
+    public string PathDrawing => Select("路径绘制", "Path Overlay", "経路描画", "Pfadzeichnung", "Tracé du chemin", "路徑繪製", "경로 그리기");
+
+    public string HiddenUILabel => Select("隐藏界面", "Hidden Game UI", "UI 非表示時", "UI ausgeblendet", "Interface masquée", "隱藏介面", "UI 숨김 시");
+
+    public string EntryToggle => Select("条目开关", "Bar Entry", "項目表示", "Eintrag", "Entrée", "項目開關", "항목 표시");
+
+    public string QuickClickActions => Select("快捷点击动作", "Click Actions", "クリック操作", "Klickaktionen", "Actions au clic", "快捷點擊動作", "클릭 동작");
+
+    public string CommandPrefixHint => Select("支持 /nx 与 /navex 前缀", "Supports /nx and /navex prefixes", "/nx と /navex の両方に対応", "Unterstützt /nx und /navex", "Prend en charge /nx et /navex", "支援 /nx 與 /navex 前綴", "/nx 및 /navex 접두사 지원");
+
     public string AutoLoadNavmesh => Select
     (
         "切换区域时自动加载导航",

@@ -56,6 +56,12 @@ internal sealed partial class WorldEditor
 
     public bool    Dragging     => drag != null;
     public object? HoveredDraft { private get; set; }
+    public string  Prompt       => prompt;
+    public bool    ShowAll
+    {
+        get => showAll;
+        set => showAll = value;
+    }
 
     [LibraryImport("user32.dll")]
     private static partial short GetAsyncKeyState(int virtualKey);
@@ -86,6 +92,36 @@ internal sealed partial class WorldEditor
         Cancel();
         selectingScene = true;
         prompt         = "悬停预览碰撞体，单击选中实例和三角形";
+    }
+
+    public void SelectDraft()
+    {
+        Cancel();
+        selecting = true;
+        prompt    = "单击草稿中的碰撞体、实例或连接线";
+    }
+
+    public void DrawPlacementMenuItems()
+    {
+        foreach (var kind in Enum.GetValues<Shape>())
+        {
+            if (ImGui.Selectable(DraftInspector.Label(kind)))
+                tool = kind;
+        }
+
+        ImGui.Separator();
+
+        foreach (var kind in Enum.GetValues<DraftMeshLinkKind>())
+        {
+            if (ImGui.Selectable(DraftInspector.Label(kind)))
+                tool = kind;
+        }
+
+        if (ImGui.Selectable("离网连接"))
+            tool = "离网连接";
+
+        if (tool != null)
+            prompt = $"{DraftInspector.Label(tool)} · 单击起点";
     }
 
     public void DrawTools(bool scene)

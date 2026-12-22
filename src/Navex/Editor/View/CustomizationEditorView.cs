@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Services;
 using Lumina.Excel.Sheets;
 using Navex.Core.Data;
@@ -10,6 +12,7 @@ using Navex.Game;
 using Navex.Game.Scene;
 using Navex.Hosting;
 using Navex.Runtime;
+using Navex.UI;
 using Navex.UI.Debug.Collision;
 using Navex.UI.Debug.Common;
 using Navex.UI.Debug.Mesh;
@@ -38,10 +41,7 @@ internal sealed partial class CustomizationEditorView
     private enum Page
     {
         Draft,
-        Scene,
-        Settings,
-        Preview,
-        Workspace
+        Scene
     }
 
     private readonly CustomizationDraftPersistence persistence   = new(paths.CustomizationEditorDirectory);
@@ -71,12 +71,11 @@ internal sealed partial class CustomizationEditorView
     private int                 sceneRevision   = -1;
     private bool                originalScene;
 
-    private          string                          search = "";
-    private          bool                            confirmRemoval;
-    private          bool                            focusSelection;
-    private          int                             listRevision = -1;
-    private          DraftDocument.Section?          listSection;
-    private readonly List<(int Index, string Title)> rows = [];
+    private          string search = "";
+    private          bool   confirmRemoval;
+    private          bool   focusSelection;
+    private          float  onboardingCardHeight;
+    private readonly bool[] sectionExpanded = [true, true, true, true, true, true];
 
     public void Dispose()
     {
@@ -162,7 +161,7 @@ internal sealed partial class CustomizationEditorView
                                     null;
                 links           = new(preview.Links, drawer);
                 previewRevision = buildRevision;
-                status          = "构建完成，可在预览页检查导航网格";
+                status          = "构建完成，可在右侧面板检查导航网格";
             }
             else
                 status = $"提取完成，共 {scene.Meshes.Count} 个网格";
@@ -276,7 +275,6 @@ internal sealed partial class CustomizationEditorView
         scene                    = null;
         sceneRevision            = -1;
         observedRevision         = 0;
-        listRevision             = -1;
         focusSelection           = false;
         confirmRemoval           = false;
         search                   = "";
@@ -322,7 +320,6 @@ internal sealed partial class CustomizationEditorView
         if (mode is Operation.Build or Operation.Extract &&
             document!.Validate().Count > 0)
         {
-            page  = Page.Preview;
             error = "请先处理草稿检查中的问题";
             return;
         }
@@ -346,154 +343,73 @@ internal sealed partial class CustomizationEditorView
         }
     }
 
-    public void Draw()
+    private void ExportDraft(DraftDocument active)
+    {
+        try
+        {
+            if (active.Validate().Count != 0)
+            {
+                error = "请先处理草稿检查中的问题";
+                return;
+            }
+
+            var result = CustomizationDraftExporter.Export(active.Draft, new(active.Workspace.Settings.ExportDirectory));
+            error  = null;
+            status = $"已导出 {result.File.FullName}";
+        }
+        catch (Exception exception)
+        {
+            error = exception.Message;
+        }
+    }
+
+    public void Draw(System.Action? onOpenDebug = null, System.Action? onOpenMain = null)
     {
         visible = true;
+        var scale = ImGuiHelpers.GlobalScale;
 
-        if (saveError != null)
-        {
-            ImGui.TextWrapped(saveError);
-            if (ImGui.Button("重新保存"))
-                Save();
-        }
+        NavexTheme.DrawWindowTopAccentBar();
 
         if (!LoadTerritory())
         {
-            if (failedTerritory != 0)
+            var pad = new Vector2(24f * scale, 20f * scale);
+            using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, pad))
             {
-                ImGui.TextWrapped(error ?? "");
-                if (ImGui.Button("重新读取"))
-                    failedTerritory = 0;
+                if (ImGui.BeginChild("##editor_wait", ImGui.GetContentRegionAvail(), false, ImGuiWindowFlags.AlwaysUseWindowPadding))
+                {
+                    if (failedTerritory != 0)
+                    {
+                        NavexTheme.DrawCalloutBox(error ?? "工作区读取失败", NavexTheme.Danger);
+                        ImGui.Dummy(new(0f, 6f * scale));
+                        if (ImGui.Button("重新读取"))
+                            failedTerritory = 0;
+                    }
+                    else
+                        NavexTheme.DrawCalloutBox("等待区域和场景加载完成...", NavexTheme.TextMuted);
+                }
+
+                ImGui.EndChild();
             }
-            else
-                ImGui.TextDisabled("等待区域和场景加载完成");
 
             return;
         }
 
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted($"{store.TerritoryName} · {store.TerritoryID}");
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(store.TerritoryKey);
-        ImGui.SameLine();
-        ImGui.SetNextItemWidth(Math.Max(110, ImGui.GetContentRegionAvail().X * 0.42f));
+        DrawTopToolbar(document, onOpenDebug, onOpenMain);
+        DrawStatusBanners();
 
-        if (ImGui.BeginCombo("##workspace", document?.Workspace.WorkspaceName ?? "选择工作区"))
-        {
-            foreach (var workspace in store.Workspaces)
-            {
-                if (ImGui.Selectable($"{workspace.WorkspaceName}##{workspace.WorkspaceId}", document?.Workspace == workspace) &&
-                    document?.Workspace != workspace)
-                {
-                    SelectWorkspace(workspace);
-                    Save();
-                }
-            }
-
-            ImGui.EndCombo();
-        }
-
-        ImGui.SameLine();
-        if (ImGui.Button("新建"))
-            ImGui.OpenPopup("new-workspace");
-
-        if (ImGui.BeginPopup("new-workspace"))
-        {
-            if (ImGui.Selectable("空白工作区"))
-                AddWorkspace(new(), "工作区");
-            if (document != null &&
-                ImGui.Selectable("复制当前草稿"))
-                AddWorkspace(document.Draft.Clone(), "副本");
-            if (!builder.Running &&
-                ImGui.Selectable("从区域定制导入"))
-                Start(Operation.Import);
-            ImGui.EndPopup();
-        }
-
-        if (document != null)
-        {
-            ImGui.SameLine();
-            if (ImGui.Button
-                (
-                    dirty ?
-                        "保存 *" :
-                        "保存"
-                ))
-                Save();
-        }
-
-        if (builder.Running)
-        {
-            var title = operation switch
-            {
-                Operation.Build   => "构建导航预览",
-                Operation.Import  => "导入区域定制",
-                Operation.Extract => "提取草稿场景",
-                _                 => "提取原始场景"
-            };
-
-            if (ImGui.SmallButton("取消任务"))
-            {
-                builder.Cancel();
-                if (browser == null &&
-                    page    == Page.Scene)
-                    world.Cancel();
-                status = "任务已取消";
-            }
-
-            ImGui.SameLine();
-            ImGui.ProgressBar(builder.Progress, new(-1, ImGui.GetTextLineHeight()), $"{title} · {builder.Progress:P0}");
-        }
-
-        if (error != null)
-        {
-            if (ImGui.SmallButton("关闭提示"))
-                error = null;
-            ImGui.SameLine();
-            ImGui.TextWrapped(error ?? "");
-        }
-        else if (status.Length != 0)
-            ImGui.TextWrapped(status);
-
-        ImGui.Separator();
+        var footerH = MathF.Max(26f * scale, ImGui.GetTextLineHeight() + (10f * scale));
+        var bodyH   = MathF.Max(1f, ImGui.GetContentRegionAvail().Y - footerH - 1f);
 
         if (document is not { } active)
         {
-            ImGui.Spacing();
-            ImGui.TextUnformatted("此区域暂无工作区");
-            ImGui.TextWrapped("空白工作区可直接放置碰撞体和连接。导入会读取当前场景的定制并构建网格，完成后生成独立草稿。");
-            if (ImGui.Button("创建空白工作区"))
-                AddWorkspace(new(), "工作区");
-            ImGui.SameLine();
-            if (!builder.Running &&
-                ImGui.Button("从区域定制导入"))
-                Start(Operation.Import);
+            DrawEmptyWorkspaceOnboarding(bodyH);
+            DrawBottomStatusBar(null);
             return;
         }
 
-        DrawNavigation(active);
-        ImGui.BeginChild("##editor-body", Vector2.Zero);
-        ImGui.PushID(active.Workspace.WorkspaceId);
+        DrawThreeColumnWorkspace(active, bodyH);
+        DrawBottomStatusBar(active);
 
-        switch (page)
-        {
-            case Page.Draft:
-            case Page.Scene:
-                DrawObjects(active);
-                break;
-            case Page.Settings:
-                DrawSettings(active);
-                break;
-            case Page.Preview:
-                DrawPreview(active);
-                break;
-            case Page.Workspace:
-                DrawWorkspace(active);
-                break;
-        }
-
-        ImGui.PopID();
-        ImGui.EndChild();
         if (active != document)
             return;
 
@@ -505,7 +421,6 @@ internal sealed partial class CustomizationEditorView
             if (active.Selected != selection)
             {
                 search         = "";
-                listRevision   = -1;
                 focusSelection = true;
             }
         }
@@ -523,16 +438,28 @@ internal sealed partial class CustomizationEditorView
         }
     }
 
-    private void DrawWorkspace(DraftDocument active)
+    private void DrawWorkspacePopupContent(DraftDocument active)
     {
+        var scale     = ImGuiHelpers.GlobalScale;
         var workspace = active.Workspace;
         var settings  = workspace.Settings;
-        ImGui.TextDisabled("工作区设置");
+
+        NavexTheme.DrawSectionHeader("工作区设置");
+        ImGui.Dummy(new(0f, 4f * scale));
+
+        ImGui.SetNextItemWidth(260f * scale);
         var changed = ImGui.InputText("名称", ref workspace.WorkspaceName);
-        changed |= ImGui.Checkbox("自动保存", ref settings.AutoSave);
-        ImGui.TextWrapped("切换工作区、离开区域或卸载插件时会保存全部改动。切换工作区会清空撤销记录。");
+        changed |= NavexTheme.DrawToggle("##ws_autosave", "自动保存", ref settings.AutoSave);
+        NavexTheme.DrawHelpText("切换工作区、离开区域或卸载插件时会保存全部改动。切换工作区会清空撤销记录。");
+
+        ImGui.Dummy(new(0f, 6f * scale));
         ImGui.Separator();
-        ImGui.TextDisabled("导出区域定制");
+        ImGui.Dummy(new(0f, 6f * scale));
+
+        NavexTheme.DrawSectionHeader("导出区域定制");
+        ImGui.Dummy(new(0f, 4f * scale));
+
+        ImGui.SetNextItemWidth(260f * scale);
         changed |= ImGui.InputText("输出目录", ref settings.ExportDirectory);
 
         if (ImGui.SmallButton("使用默认目录"))
@@ -547,27 +474,20 @@ internal sealed partial class CustomizationEditorView
             saveAt = Environment.TickCount64 + 650;
         }
 
-        ImGui.TextWrapped("导出的 C# 文件使用项目内的草稿执行器。同一区域的工作区使用相同文件名，导出会覆盖已有文件。同一区域已有手写定制时需先合并。");
+        NavexTheme.DrawHelpText("导出的 C# 文件使用项目内的草稿执行器。同一区域的工作区使用相同文件名，导出会覆盖已有文件。");
+        ImGui.Dummy(new(0f, 4f * scale));
 
-        try
+        using (ImRaii.PushId("ws_export"))
         {
-            if (ImGui.Button("导出 C#"))
-            {
-                if (active.Validate().Count != 0)
-                {
-                    page  = Page.Preview;
-                    error = "请先处理草稿检查中的问题";
-                    return;
-                }
+            if (NavexTheme.DrawAccentButton("导出 C#"))
+                ExportDraft(active);
+        }
 
-                var result = CustomizationDraftExporter.Export(active.Draft, new(settings.ExportDirectory));
-                error  = null;
-                status = $"已导出 {result.File.FullName}";
-            }
+        ImGui.SameLine();
 
-            ImGui.SameLine();
-
-            if (ImGui.Button("打开目录"))
+        if (ImGui.Button("打开目录##ws_open_dir"))
+        {
+            try
             {
                 var directory = Directory.CreateDirectory(settings.ExportDirectory);
                 Process.Start
@@ -578,23 +498,27 @@ internal sealed partial class CustomizationEditorView
                     }
                 );
             }
-        }
-        catch (Exception exception)
-        {
-            error = exception.Message;
+            catch (Exception exception)
+            {
+                error = exception.Message;
+            }
         }
 
+        ImGui.Dummy(new(0f, 6f * scale));
         ImGui.Separator();
-        ImGui.TextDisabled("移除工作区");
-        ImGui.TextWrapped("移除会同时清除该工作区的草稿和撤销记录，已导出的文件会保留。");
-        ImGui.Checkbox($"确认移除 {workspace.WorkspaceName}###confirm", ref confirmRemoval);
+        ImGui.Dummy(new(0f, 6f * scale));
+
+        NavexTheme.DrawSectionHeader("移除工作区");
+        NavexTheme.DrawHelpText("移除会同时清除该工作区的草稿和撤销记录，已导出的文件会保留。");
+        NavexTheme.DrawToggle("##ws_confirm_remove", $"确认移除 {workspace.WorkspaceName}", ref confirmRemoval);
 
         if (confirmRemoval &&
-            ImGui.Button("移除当前工作区"))
+            NavexTheme.DrawDangerButton("移除当前工作区##ws_remove"))
         {
             store.Workspaces.Remove(workspace);
             SelectWorkspace(store.Workspaces.FirstOrDefault());
             Save();
+            ImGui.CloseCurrentPopup();
         }
     }
 }

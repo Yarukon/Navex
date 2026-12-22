@@ -48,6 +48,11 @@ internal sealed class SettingsView
         DTRClickAction.ReloadNavmesh
     ];
 
+    private static readonly int[]   CacheRetentionPresets = [0, 7, 30];
+    private static readonly float[] TolerancePresets      = [0.05f, 0.25f, 0.50f, 1.00f];
+    private static readonly float[] StuckPresets          = [1.0f, 2.5f, 5.0f, 8.0f];
+    private static readonly float[] LineWidthPresets      = [1.0f, 2.5f, 4.0f, 6.0f];
+
     private Section         activeSection = Section.General;
     private NavCacheSummary cachedSummary;
     private long            nextCacheRefreshTick;
@@ -61,13 +66,16 @@ internal sealed class SettingsView
         var config = configStore.Current;
         var loc    = new Localization(config.UILanguage);
 
+        NavexTheme.DrawWindowTopAccentBar();
         DrawTopStatusBar(loc);
 
         var scale         = ImGuiHelpers.GlobalScale;
-        var sidebarWidth  = MathF.Min(CalculateSidebarWidth(loc, scale), ImGui.GetContentRegionAvail().X * 0.42f);
+        var sidebarWidth  = MathF.Min(CalculateSidebarWidth(loc, scale), ImGui.GetContentRegionAvail().X * 0.38f);
         var contentHeight = MathF.Max(1f, ImGui.GetContentRegionAvail().Y);
 
-        using var table = ImRaii.Table("##MainLayout", 2, ImGuiTableFlags.None);
+        using var cellPad = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, Vector2.Zero);
+        using var spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, Vector2.Zero);
+        using var table   = ImRaii.Table("##MainLayout", 2, ImGuiTableFlags.BordersInnerV);
 
         if (!table)
             return;
@@ -100,8 +108,8 @@ internal sealed class SettingsView
         var flightProgress = dataLoader.FlightLoadProgress;
         var moveState      = moveExecutor.GetState();
 
-        var padX   = 12f * scale;
-        var padY   = 8f  * scale;
+        var padX   = 14f * scale;
+        var padY   = 7f * scale;
         var availW = ImGui.GetContentRegionAvail().X;
         var draw   = ImGui.GetWindowDrawList();
 
@@ -146,23 +154,16 @@ internal sealed class SettingsView
 
         var rectMax = new Vector2
         (
-            startPos.X               + availW,
+            startPos.X + availW,
             ImGui.GetItemRectMax().Y + padY
         );
 
         draw.ChannelsSetCurrent(0);
-        draw.AddRectFilled(startPos, rectMax, ImGui.GetColorU32(NavexTheme.SidebarBg), 8f * scale);
-        draw.AddRect(startPos, rectMax, ImGui.GetColorU32(NavexTheme.Border), 8f          * scale, ImDrawFlags.None, 1f);
+        draw.AddRectFilled(startPos, rectMax, ImGui.GetColorU32(NavexTheme.SurfaceLow));
+        draw.AddLine(new(startPos.X, rectMax.Y), rectMax, ImGui.GetColorU32(NavexTheme.Border), 1f);
         draw.ChannelsMerge();
 
-        ImGui.SetCursorScreenPos
-        (
-            startPos with
-            {
-                Y = rectMax.Y
-            }
-        );
-        ImGui.Dummy(new(0f, 3f * scale));
+        ImGui.SetCursorScreenPos(startPos with { Y = rectMax.Y + 1f });
     }
 
     private void DrawTopActionButtons
@@ -177,7 +178,7 @@ internal sealed class SettingsView
         var framePadX = ImGui.GetStyle().FramePadding.X * 2f;
 
         var reloadText = loc.ReloadAction;
-        var totalWidth = ImGui.CalcTextSize(reloadText).X + framePadX;
+        var totalWidth = CalcIconButtonWidth(FontAwesomeIcon.SyncAlt, reloadText, framePadX, scale);
 
         string? pauseText = null;
         string? stopText  = null;
@@ -189,7 +190,7 @@ internal sealed class SettingsView
                             loc.PauseAction;
             stopText   =  loc.StopAction;
             totalWidth += ImGui.CalcTextSize(pauseText).X + framePadX + spacing;
-            totalWidth += ImGui.CalcTextSize(stopText).X  + framePadX + spacing;
+            totalWidth += ImGui.CalcTextSize(stopText).X + framePadX + spacing;
         }
 
         var currentRightX = ImGui.GetItemRectMax().X;
@@ -200,7 +201,7 @@ internal sealed class SettingsView
             ImGui.SetCursorScreenPos(new(rightEdgeScreenX - totalWidth, ImGui.GetCursorScreenPos().Y));
         }
 
-        if (ImGui.Button($"{reloadText}##TopReload"))
+        if (DrawIconButton("##TopReload", FontAwesomeIcon.SyncAlt, reloadText))
             dataLoader.Reload(true);
 
         if (pauseText != null &&
@@ -226,13 +227,12 @@ internal sealed class SettingsView
         Action       onOpenEditor
     )
     {
-        var       scale  = ImGuiHelpers.GlobalScale;
-        using var bg     = ImRaii.PushColor(ImGuiCol.ChildBg, NavexTheme.SidebarBg);
-        using var border = ImRaii.PushColor(ImGuiCol.Border,  NavexTheme.Border);
-        using var round  = ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 8f * scale);
-        using var pad    = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(8f * scale, 10f * scale));
+        var       scale   = ImGuiHelpers.GlobalScale;
+        using var bg      = ImRaii.PushColor(ImGuiCol.ChildBg, NavexTheme.SurfaceLow);
+        using var pad     = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(8f * scale, 10f * scale));
+        using var spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f * scale, 4f * scale));
 
-        if (ImGui.BeginChild("##Sidebar", new(0f, height), true))
+        if (ImGui.BeginChild("##Sidebar", new(0f, height), false, ImGuiWindowFlags.AlwaysUseWindowPadding))
         {
             if (NavexTheme.DrawNavButton("##nav_general", FontAwesomeIcon.SlidersH, loc.NavGeneral, activeSection == Section.General))
                 activeSection = Section.General;
@@ -247,8 +247,8 @@ internal sealed class SettingsView
                 activeSection = Section.Help;
 
             var itemSpacingY    = ImGui.GetStyle().ItemSpacing.Y;
-            var navButtonHeight = 34f * scale;
-            var footerHeight    = (navButtonHeight * 2f)          + ImGui.GetTextLineHeight() + (itemSpacingY * 5f) + (2f * scale);
+            var navButtonHeight = 32f * scale;
+            var footerHeight    = (navButtonHeight * 2f) + ImGui.GetTextLineHeight() + (itemSpacingY * 5f) + (6f * scale);
             var remainY         = ImGui.GetContentRegionAvail().Y - footerHeight;
 
             if (remainY > 0f)
@@ -257,11 +257,13 @@ internal sealed class SettingsView
             using (ImRaii.PushColor(ImGuiCol.Separator, NavexTheme.Divider))
                 ImGui.Separator();
 
-            ImGui.Spacing();
-            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + (6f * scale));
+            ImGui.Dummy(new(0f, 2f * scale));
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + (8f * scale));
 
-            using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextSecondary))
+            using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
                 ImGui.TextUnformatted(loc.DeveloperTools);
+
+            ImGui.Dummy(new(0f, 2f * scale));
 
             if (NavexTheme.DrawNavButton("##nav_debug", FontAwesomeIcon.Terminal, loc.OpenDebugWindow, false))
                 onOpenDebug();
@@ -280,7 +282,12 @@ internal sealed class SettingsView
         float        height
     )
     {
-        if (ImGui.BeginChild("##SettingsContent", new(0f, height)))
+        var       scale   = ImGuiHelpers.GlobalScale;
+        using var bg      = ImRaii.PushColor(ImGuiCol.ChildBg, NavexTheme.WindowBg);
+        using var pad     = ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(22f * scale, 18f * scale));
+        using var spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f * scale, 6f * scale));
+
+        if (ImGui.BeginChild("##SettingsContent", new(0f, height), false, ImGuiWindowFlags.AlwaysUseWindowPadding))
         {
             switch (activeSection)
             {
@@ -311,53 +318,136 @@ internal sealed class SettingsView
         Localization loc
     )
     {
-        NavexTheme.DrawCard
+        var scale  = ImGuiHelpers.GlobalScale;
+        var labelW = MathF.Min(160f * scale, ImGui.GetContentRegionAvail().X * 0.30f);
+
+        NavexTheme.DrawSectionHeader(loc.CardGeneral);
+        ImGui.Dummy(new(0f, 6f * scale));
+
+        DrawFormRow
         (
-            loc.CardGeneral,
+            "##row_lang",
+            loc.LanguageLabel,
+            labelW,
             () =>
             {
-                var languageIndex = loc.LanguageIndex;
-                ImGui.SetNextItemWidth(220f * ImGuiHelpers.GlobalScale);
+                ReadOnlySpan<string> primaryNames = [Localization.LanguageNames[0], Localization.LanguageNames[1], Localization.LanguageNames[2]];
+                var langIdx   = loc.LanguageIndex;
+                var segIdx    = langIdx <= 2 ? langIdx : -1;
+                var availW    = ImGui.GetContentRegionAvail().X;
+                var moreW     = MathF.Min(110f * scale, availW * 0.32f);
+                var segW      = MathF.Max(180f * scale, availW - moreW - (8f * scale));
 
-                if (ImGui.Combo($"{loc.LanguageLabel}###UILanguage", ref languageIndex, Localization.LanguageNames, Localization.LanguageNames.Length))
+                if (NavexTheme.DrawSegmentedControl("##lang_seg", primaryNames, ref segIdx, segW) &&
+                    segIdx >= 0 && segIdx < 3)
                 {
-                    config.UILanguage = Localization.Languages[languageIndex];
+                    config.UILanguage = Localization.Languages[segIdx];
                     configStore.Save();
                 }
 
-                ImGui.Spacing();
-                DrawCheckbox(loc.AutoLoadNavmesh, config.AutoLoadNavmesh, value => config.AutoLoadNavmesh = value, loc.AutoLoadNavmeshHelp);
+                ImGui.SameLine(0f, 8f * scale);
+                ImGui.SetNextItemWidth(moreW);
+
+                var preview = langIdx >= 3 ?
+                                  Localization.LanguageNames[langIdx] :
+                                  loc.MoreLanguages;
+
+                using var combo = ImRaii.Combo("##lang_more", preview);
+                if (combo)
+                {
+                    for (var i = 0; i < Localization.Languages.Length; ++i)
+                    {
+                        var selected = i == langIdx;
+                        if (ImGui.Selectable(Localization.LanguageNames[i], selected) && !selected)
+                        {
+                            config.UILanguage = Localization.Languages[i];
+                            configStore.Save();
+                        }
+                    }
+                }
             }
         );
 
-        RefreshCacheSummaryIfNeeded();
-
-        NavexTheme.DrawCard
+        DrawFormRow
         (
-            loc.CardCache,
+            "##row_autoload",
+            loc.AutoLoadStrategy,
+            labelW,
             () =>
             {
-                DrawSliderInt
+                var autoLoad = config.AutoLoadNavmesh;
+                if (NavexTheme.DrawToggle("##toggle_autoload", loc.AutoLoadNavmesh, ref autoLoad))
+                {
+                    config.AutoLoadNavmesh = autoLoad;
+                    configStore.Save();
+                }
+
+                NavexTheme.DrawHelpText(loc.AutoLoadNavmeshHelp);
+            }
+        );
+
+        DrawSectionDivider();
+        RefreshCacheSummaryIfNeeded();
+
+        NavexTheme.DrawSectionHeader(loc.CardCache);
+        ImGui.Dummy(new(0f, 6f * scale));
+
+        DrawFormRow
+        (
+            "##row_cache_days",
+            loc.CacheRetentionDays,
+            labelW,
+            () =>
+            {
+                var days = config.CacheRetentionDays;
+                string[] presetLabels = [loc.PermanentOption, "7", "30"];
+                var (changed, deactivated) = NavexTheme.DrawGraduatedSliderInt
                 (
-                    loc.CacheRetentionDays,
-                    config.CacheRetentionDays,
-                    value => config.CacheRetentionDays = value,
+                    "##cache_days",
+                    loc.RetentionLimit,
+                    ref days,
                     0,
                     90,
-                    "%d",
-                    loc.CacheRetentionDaysHelp
+                    CacheRetentionPresets,
+                    presetLabels
                 );
 
-                ImGui.Spacing();
-                ImGui.TextUnformatted($"{loc.CacheSummary}: {cachedSummary.FileCount} · {FormatBytes(cachedSummary.TotalBytes)}");
-                ImGui.Spacing();
+                if (changed)
+                    config.CacheRetentionDays = days;
 
-                if (ImGui.Button($"{loc.OpenCacheFolder}##OpenCache"))
+                if (deactivated)
+                    configStore.Save();
+
+                ImGui.Dummy(new(0f, 2f * scale));
+                NavexTheme.DrawHelpText(loc.CacheRetentionDaysHelp);
+            }
+        );
+
+        DrawFormRow
+        (
+            "##row_cache_sum",
+            loc.CacheSummary,
+            labelW,
+            () =>
+            {
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted($"{cachedSummary.FileCount} · {FormatBytes(cachedSummary.TotalBytes)}");
+            }
+        );
+
+        DrawFormRow
+        (
+            "##row_cache_act",
+            loc.CacheActions,
+            labelW,
+            () =>
+            {
+                if (DrawIconButton("##OpenCache", FontAwesomeIcon.FolderOpen, loc.OpenCacheFolder))
                     OpenDirectory(cacheStore.CacheDirectory);
 
-                ImGui.SameLine();
+                ImGui.SameLine(0f, 8f * scale);
 
-                if (ImGui.Button($"{loc.ClearExpiredCache}##PruneCache"))
+                if (DrawIconButton("##PruneCache", FontAwesomeIcon.Broom, loc.ClearExpiredCache))
                 {
                     cacheStore.RemoveExpired();
                     nextCacheRefreshTick = 0;
@@ -373,41 +463,117 @@ internal sealed class SettingsView
         Localization loc
     )
     {
-        NavexTheme.DrawCard
+        var scale  = ImGuiHelpers.GlobalScale;
+        var labelW = MathF.Min(160f * scale, ImGui.GetContentRegionAvail().X * 0.30f);
+
+        NavexTheme.DrawSectionHeader(loc.CardMovementControl);
+        ImGui.Dummy(new(0f, 6f * scale));
+
+        DrawFormRow
         (
-            loc.CardMovementControl,
+            "##row_cancel",
+            loc.CancelStrategy,
+            labelW,
             () =>
             {
-                DrawCheckbox(loc.CancelMoveOnUserInput, config.CancelMoveOnUserInput, value => config.CancelMoveOnUserInput = value, loc.CancelMoveOnUserInputHelp);
-                ImGui.Spacing();
-                DrawSliderFloat(loc.PathTolerance, config.PathTolerance, value => config.PathTolerance = value, 0.01f, 1f, "%.2f", loc.PathToleranceHelp);
-            }
-        );
-
-        NavexTheme.DrawCard
-        (
-            loc.CardStuckRecovery,
-            () =>
-            {
-                DrawCheckbox(loc.HandlePlayerStuck, config.HandlePlayerStuck, value => config.HandlePlayerStuck = value, loc.HandlePlayerStuckHelp);
-
-                if (config.HandlePlayerStuck)
+                var cancel = config.CancelMoveOnUserInput;
+                if (NavexTheme.DrawToggle("##toggle_cancel", loc.CancelMoveOnUserInput, ref cancel))
                 {
-                    ImGui.Spacing();
-                    using var indent = ImRaii.PushIndent();
-                    DrawSliderFloat
-                    (
-                        loc.UnstuckDetectionSeconds,
-                        config.UnstuckDetectionSeconds,
-                        value => config.UnstuckDetectionSeconds = value,
-                        0.5f,
-                        10f,
-                        "%.1f",
-                        loc.UnstuckDetectionSecondsHelp
-                    );
+                    config.CancelMoveOnUserInput = cancel;
+                    configStore.Save();
                 }
+
+                NavexTheme.DrawHelpText(loc.CancelMoveOnUserInputHelp);
             }
         );
+
+        DrawFormRow
+        (
+            "##row_tol",
+            loc.PathTolerance,
+            labelW,
+            () =>
+            {
+                var tol = config.PathTolerance;
+                var (changed, deactivated) = NavexTheme.DrawGraduatedSliderFloat
+                (
+                    "##path_tol",
+                    loc.ArrivalDistance,
+                    ref tol,
+                    0.01f,
+                    1.00f,
+                    "%.2f",
+                    TolerancePresets,
+                    "%.2f"
+                );
+
+                if (changed)
+                    config.PathTolerance = tol;
+
+                if (deactivated)
+                    configStore.Save();
+
+                ImGui.Dummy(new(0f, 2f * scale));
+                NavexTheme.DrawHelpText(loc.PathToleranceHelp);
+            }
+        );
+
+        DrawSectionDivider();
+
+        NavexTheme.DrawSectionHeader(loc.CardStuckRecovery);
+        ImGui.Dummy(new(0f, 6f * scale));
+
+        DrawFormRow
+        (
+            "##row_stuck",
+            loc.StuckSwitch,
+            labelW,
+            () =>
+            {
+                var handle = config.HandlePlayerStuck;
+                if (NavexTheme.DrawToggle("##toggle_stuck", loc.HandlePlayerStuck, ref handle))
+                {
+                    config.HandlePlayerStuck = handle;
+                    configStore.Save();
+                }
+
+                NavexTheme.DrawHelpText(loc.HandlePlayerStuckHelp);
+            }
+        );
+
+        if (config.HandlePlayerStuck)
+        {
+            DrawFormRow
+            (
+                "##row_stuck_sec",
+                loc.UnstuckDetectionSeconds,
+                labelW,
+                () =>
+                {
+                    var sec = config.UnstuckDetectionSeconds;
+                    var (changed, deactivated) = NavexTheme.DrawGraduatedSliderFloat
+                    (
+                        "##stuck_sec",
+                        loc.StuckThreshold,
+                        ref sec,
+                        0.5f,
+                        10.0f,
+                        "%.1f",
+                        StuckPresets,
+                        "%.1f"
+                    );
+
+                    if (changed)
+                        config.UnstuckDetectionSeconds = sec;
+
+                    if (deactivated)
+                        configStore.Save();
+
+                    ImGui.Dummy(new(0f, 2f * scale));
+                    NavexTheme.DrawHelpText(loc.UnstuckDetectionSecondsHelp);
+                }
+            );
+        }
     }
 
     private void DrawDisplayAndDTRSection
@@ -416,164 +582,299 @@ internal sealed class SettingsView
         Localization loc
     )
     {
-        NavexTheme.DrawCard
+        var scale  = ImGuiHelpers.GlobalScale;
+        var labelW = MathF.Min(160f * scale, ImGui.GetContentRegionAvail().X * 0.30f);
+
+        NavexTheme.DrawSectionHeader(loc.CardPathOverlay);
+        ImGui.Dummy(new(0f, 6f * scale));
+
+        DrawFormRow
         (
-            loc.CardPathOverlay,
+            "##row_path_overlay",
+            loc.PathDrawing,
+            labelW,
             () =>
             {
-                DrawCheckbox(loc.ShowWaypoints, config.ShowWaypoints, value => config.ShowWaypoints = value, loc.ShowWaypointsHelp);
+                var show = config.ShowWaypoints;
+                if (NavexTheme.DrawToggle("##toggle_waypoints", loc.ShowWaypoints, ref show))
+                {
+                    config.ShowWaypoints = show;
+                    configStore.Save();
+                }
+
+                NavexTheme.DrawHelpText(loc.ShowWaypointsHelp);
 
                 if (config.ShowWaypoints)
                 {
-                    ImGui.Spacing();
-                    using var indent = ImRaii.PushIndent();
-                    DrawCheckbox
+                    ImGui.Dummy(new(0f, 4f * scale));
+                    DrawAccentIndentedBlock
                     (
-                        loc.ColorWaypointsByAction,
-                        config.ColorWaypointsByAction,
-                        value => config.ColorWaypointsByAction = value,
-                        loc.ColorWaypointsByActionHelp
-                    );
-                    DrawCheckbox(loc.ShowWaypointNodes, config.ShowWaypointNodes, value => config.ShowWaypointNodes = value);
-                    DrawSliderFloat
-                    (
-                        loc.WaypointLineThickness,
-                        config.WaypointLineThickness,
-                        value => config.WaypointLineThickness = value,
-                        1f,
-                        6f,
-                        "%.1f"
+                        () =>
+                        {
+                            var colorByAction = config.ColorWaypointsByAction;
+                            if (NavexTheme.DrawToggle("##toggle_color_action", loc.ColorWaypointsByAction, ref colorByAction))
+                            {
+                                config.ColorWaypointsByAction = colorByAction;
+                                configStore.Save();
+                            }
+
+                            NavexTheme.DrawHelpText(loc.ColorWaypointsByActionHelp);
+
+                            ImGui.Dummy(new(0f, 2f * scale));
+
+                            var showNodes = config.ShowWaypointNodes;
+                            if (NavexTheme.DrawToggle("##toggle_wp_nodes", loc.ShowWaypointNodes, ref showNodes))
+                            {
+                                config.ShowWaypointNodes = showNodes;
+                                configStore.Save();
+                            }
+
+                            ImGui.Dummy(new(0f, 4f * scale));
+
+                            var thickness = config.WaypointLineThickness;
+                            var (changed, deactivated) = NavexTheme.DrawGraduatedSliderFloat
+                            (
+                                "##wp_thickness",
+                                loc.WaypointLineThickness,
+                                ref thickness,
+                                1.0f,
+                                6.0f,
+                                "%.1f",
+                                LineWidthPresets,
+                                "%.1f"
+                            );
+
+                            if (changed)
+                                config.WaypointLineThickness = thickness;
+
+                            if (deactivated)
+                                configStore.Save();
+                        }
                     );
                 }
-
-                ImGui.Spacing();
-                DrawCheckbox
-                    (loc.RenderWhenGameUIHidden, config.RenderWhenGameUIHidden, value => config.RenderWhenGameUIHidden = value, loc.RenderWhenGameUIHiddenHelp);
             }
         );
 
-        NavexTheme.DrawCard
+        DrawFormRow
         (
-            loc.CardDTR,
+            "##row_hidden_ui",
+            loc.HiddenUILabel,
+            labelW,
             () =>
             {
-                DrawCheckbox(loc.EnableDTR, config.EnableDTR, value => config.EnableDTR = value, loc.EnableDTRHelp);
+                var renderHidden = config.RenderWhenGameUIHidden;
+                if (NavexTheme.DrawToggle("##toggle_hidden_ui", loc.RenderWhenGameUIHidden, ref renderHidden))
+                {
+                    config.RenderWhenGameUIHidden = renderHidden;
+                    configStore.Save();
+                }
+
+                NavexTheme.DrawHelpText(loc.RenderWhenGameUIHiddenHelp);
+            }
+        );
+
+        DrawSectionDivider();
+
+        NavexTheme.DrawSectionHeader(loc.CardDTR);
+        ImGui.Dummy(new(0f, 6f * scale));
+
+        DrawFormRow
+        (
+            "##row_dtr_enable",
+            loc.EntryToggle,
+            labelW,
+            () =>
+            {
+                var enabled = config.EnableDTR;
+                if (NavexTheme.DrawToggle("##toggle_dtr", loc.EnableDTR, ref enabled))
+                {
+                    config.EnableDTR = enabled;
+                    configStore.Save();
+                }
+
+                NavexTheme.DrawHelpText(loc.EnableDTRHelp);
 
                 if (config.EnableDTR)
                 {
-                    ImGui.Spacing();
-                    using var indent = ImRaii.PushIndent();
-                    DrawCheckbox(loc.ShowDTRPrefix, config.ShowDTRPrefix, value => config.ShowDTRPrefix = value);
-                    ImGui.Spacing();
-                    DrawDTRClickCombo(loc, loc.DTRIdleLeftClick,    config.DTRIdleLeftClick,    IdleClickActions,   value => config.DTRIdleLeftClick    = value);
-                    DrawDTRClickCombo(loc, loc.DTRIdleRightClick,   config.DTRIdleRightClick,   IdleClickActions,   value => config.DTRIdleRightClick   = value);
-                    DrawDTRClickCombo(loc, loc.DTRMovingLeftClick,  config.DTRMovingLeftClick,  MovingClickActions, value => config.DTRMovingLeftClick  = value);
-                    DrawDTRClickCombo(loc, loc.DTRMovingRightClick, config.DTRMovingRightClick, MovingClickActions, value => config.DTRMovingRightClick = value);
+                    ImGui.Dummy(new(0f, 4f * scale));
+                    var prefix = config.ShowDTRPrefix;
+                    if (NavexTheme.DrawToggle("##toggle_dtr_prefix", loc.ShowDTRPrefix, ref prefix))
+                    {
+                        config.ShowDTRPrefix = prefix;
+                        configStore.Save();
+                    }
                 }
             }
         );
+
+        if (config.EnableDTR)
+        {
+            DrawFormRow
+            (
+                "##row_dtr_clicks",
+                loc.QuickClickActions,
+                labelW,
+                () =>
+                {
+                    using var gridPad = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(6f * scale, 5f * scale));
+                    using var grid    = ImRaii.Table("##DTRClickGrid", 2, ImGuiTableFlags.None);
+
+                    if (!grid)
+                        return;
+
+                    ImGui.TableSetupColumn("Left", ImGuiTableColumnFlags.WidthStretch);
+                    ImGui.TableSetupColumn("Right", ImGuiTableColumnFlags.WidthStretch);
+
+                    ImGui.TableNextRow();
+                    ImGui.TableSetColumnIndex(0);
+                    DrawLabeledDTRClickCombo(loc, loc.DTRIdleLeftClick, config.DTRIdleLeftClick, IdleClickActions, value => config.DTRIdleLeftClick = value);
+                    ImGui.TableSetColumnIndex(1);
+                    DrawLabeledDTRClickCombo(loc, loc.DTRIdleRightClick, config.DTRIdleRightClick, IdleClickActions, value => config.DTRIdleRightClick = value);
+
+                    ImGui.TableNextRow();
+                    ImGui.TableSetColumnIndex(0);
+                    DrawLabeledDTRClickCombo(loc, loc.DTRMovingLeftClick, config.DTRMovingLeftClick, MovingClickActions, value => config.DTRMovingLeftClick = value);
+                    ImGui.TableSetColumnIndex(1);
+                    DrawLabeledDTRClickCombo(loc, loc.DTRMovingRightClick, config.DTRMovingRightClick, MovingClickActions, value => config.DTRMovingRightClick = value);
+                }
+            );
+        }
     }
 
     private static void DrawHelpSection
     (
         Localization loc
-    ) =>
-        NavexTheme.DrawCard
-        (
-            loc.CardCommands,
-            () =>
-            {
-                var lines = loc.CommandHelp.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
-                for (var i = 0; i < lines.Length; ++i)
-                {
-                    var line = lines[i];
-
-                    if (line.StartsWith('/'))
-                    {
-                        var commandToken = ExtractPrimaryCommand(line);
-
-                        if (ImGui.SmallButton($"{loc.CopyAction}##cmd{i}"))
-                            ImGui.SetClipboardText(commandToken);
-
-                        ImGui.SameLine();
-                        ImGui.TextWrapped(line);
-                    }
-                    else
-                    {
-                        ImGui.Spacing();
-                        NavexTheme.DrawHelpText(line);
-                    }
-                }
-            }
-        );
-
-    private void DrawCheckbox
-    (
-        string       label,
-        bool         currentValue,
-        Action<bool> setter,
-        string?      help = null
     )
     {
-        var value = currentValue;
+        var scale = ImGuiHelpers.GlobalScale;
 
-        if (ImGui.Checkbox(label, ref value))
+        NavexTheme.DrawSectionHeader(loc.CardCommands, loc.CommandPrefixHint);
+        ImGui.Dummy(new(0f, 8f * scale));
+
+        var lines    = loc.CommandHelp.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var notes    = new List<string>();
+        var commands = new List<(string Command, string Description)>();
+
+        foreach (var line in lines)
         {
-            setter(value);
-            configStore.Save();
+            if (line.StartsWith('/'))
+            {
+                var colonIdx = line.IndexOfAny(['：', ':']);
+                if (colonIdx > 0)
+                    commands.Add((line[..colonIdx].Trim(), line[(colonIdx + 1)..].Trim()));
+                else
+                    commands.Add((line.Trim(), string.Empty));
+            }
+            else
+                notes.Add(line);
         }
 
-        NavexTheme.DrawHelpText(help);
+        if (commands.Count > 0)
+        {
+            using var cellPad = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(8f * scale, 5f * scale));
+            using var table   = ImRaii.Table("##CommandsTable", 3, ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg);
+
+            if (table)
+            {
+                var copyBtnW = ImGui.CalcTextSize(loc.CopyAction).X + (22f * scale);
+                ImGui.TableSetupColumn("Copy", ImGuiTableColumnFlags.WidthFixed, copyBtnW);
+                ImGui.TableSetupColumn("Command", ImGuiTableColumnFlags.WidthStretch, 0.44f);
+                ImGui.TableSetupColumn("Desc", ImGuiTableColumnFlags.WidthStretch, 0.56f);
+
+                for (var i = 0; i < commands.Count; ++i)
+                {
+                    var (cmd, desc) = commands[i];
+                    var primary     = ExtractPrimaryCommand(cmd);
+
+                    ImGui.TableNextRow();
+                    ImGui.TableSetColumnIndex(0);
+                    if (ImGui.SmallButton($"{loc.CopyAction}##cmd{i}"))
+                        ImGui.SetClipboardText(primary);
+
+                    ImGui.TableSetColumnIndex(1);
+                    using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.AccentHover))
+                        ImGui.TextWrapped(cmd);
+
+                    ImGui.TableSetColumnIndex(2);
+                    using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextSecondary))
+                        ImGui.TextWrapped(desc);
+                }
+            }
+        }
+
+        foreach (var note in notes)
+        {
+            ImGui.Dummy(new(0f, 8f * scale));
+            NavexTheme.DrawCalloutBox(note);
+        }
     }
 
-    private void DrawSliderFloat
+    private static void DrawFormRow
     (
-        string        label,
-        float         currentValue,
-        Action<float> setter,
-        float         min,
-        float         max,
-        string        format,
-        string?       help = null
+        string id,
+        string label,
+        float  labelWidth,
+        Action drawControl
     )
     {
-        var value = currentValue;
-        ImGui.SetNextItemWidth(220f * ImGuiHelpers.GlobalScale);
+        var scale = ImGuiHelpers.GlobalScale;
 
-        if (ImGui.SliderFloat(label, ref value, min, max, format))
-            setter(value);
+        using var cellPad = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(0f, 6f * scale));
+        using var table   = ImRaii.Table(id, 2, ImGuiTableFlags.None);
 
-        if (ImGui.IsItemDeactivatedAfterEdit())
-            configStore.Save();
+        if (!table)
+            return;
 
-        NavexTheme.DrawHelpText(help);
+        ImGui.TableSetupColumn("Label", ImGuiTableColumnFlags.WidthFixed, labelWidth);
+        ImGui.TableSetupColumn("Control", ImGuiTableColumnFlags.WidthStretch);
+
+        ImGui.TableNextRow();
+        ImGui.TableSetColumnIndex(0);
+        ImGui.AlignTextToFramePadding();
+
+        using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextSecondary))
+            ImGui.TextWrapped(label);
+
+        ImGui.TableSetColumnIndex(1);
+        var indentW = 12f * scale;
+        ImGui.Indent(indentW);
+        drawControl();
+        ImGui.Unindent(indentW);
     }
 
-    private void DrawSliderInt
+    private static void DrawAccentIndentedBlock
     (
-        string      label,
-        int         currentValue,
-        Action<int> setter,
-        int         min,
-        int         max,
-        string      format,
-        string?     help = null
+        Action drawBody
     )
     {
-        var value = currentValue;
-        ImGui.SetNextItemWidth(220f * ImGuiHelpers.GlobalScale);
+        var scale  = ImGuiHelpers.GlobalScale;
+        var draw   = ImGui.GetWindowDrawList();
+        var startP = ImGui.GetCursorScreenPos();
+        var padX   = 12f * scale;
 
-        if (ImGui.SliderInt(label, ref value, min, max, format))
-            setter(value);
+        ImGui.SetCursorScreenPos(new(startP.X + padX, startP.Y));
+        ImGui.BeginGroup();
+        drawBody();
+        ImGui.EndGroup();
 
-        if (ImGui.IsItemDeactivatedAfterEdit())
-            configStore.Save();
-
-        NavexTheme.DrawHelpText(help);
+        var endY = ImGui.GetItemRectMax().Y;
+        draw.AddRectFilled(startP, new(startP.X + (2f * scale), endY), ImGui.GetColorU32(NavexTheme.Border));
+        ImGui.SetCursorScreenPos(new(startP.X, endY));
+        ImGui.Dummy(new(0f, 2f * scale));
     }
 
-    private void DrawDTRClickCombo
+    private static void DrawSectionDivider()
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        ImGui.Dummy(new(0f, 10f * scale));
+
+        using (ImRaii.PushColor(ImGuiCol.Separator, NavexTheme.Divider))
+            ImGui.Separator();
+
+        ImGui.Dummy(new(0f, 10f * scale));
+    }
+
+    private void DrawLabeledDTRClickCombo
     (
         Localization           loc,
         string                 label,
@@ -582,9 +883,12 @@ internal sealed class SettingsView
         Action<DTRClickAction> setter
     )
     {
-        ImGui.SetNextItemWidth(220f * ImGuiHelpers.GlobalScale);
+        using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+            ImGui.TextUnformatted(label);
 
-        using var combo = ImRaii.Combo(label, loc.FormatDTRClickAction(current));
+        ImGui.SetNextItemWidth(-1f);
+
+        using var combo = ImRaii.Combo($"##{label}", loc.FormatDTRClickAction(current));
 
         if (!combo)
             return;
@@ -600,6 +904,70 @@ internal sealed class SettingsView
                 configStore.Save();
             }
         }
+    }
+
+    private static float CalcIconButtonWidth
+    (
+        FontAwesomeIcon icon,
+        string          text,
+        float           framePadX,
+        float           scale
+    )
+    {
+        float iconW;
+        using (ImRaii.PushFont(UiBuilder.IconFont))
+            iconW = ImGui.CalcTextSize(icon.ToIconString()).X;
+
+        return iconW + (6f * scale) + ImGui.CalcTextSize(text).X + framePadX;
+    }
+
+    private static bool DrawIconButton
+    (
+        string          id,
+        FontAwesomeIcon icon,
+        string          text
+    )
+    {
+        var scale    = ImGuiHelpers.GlobalScale;
+        var framePad = ImGui.GetStyle().FramePadding;
+        var iconText = icon.ToIconString();
+        float iconW;
+
+        using (ImRaii.PushFont(UiBuilder.IconFont))
+            iconW = ImGui.CalcTextSize(iconText).X;
+
+        var textSize = ImGui.CalcTextSize(text);
+        var gap      = 6f * scale;
+        var width    = iconW + gap + textSize.X + (framePad.X * 2f);
+        var height   = ImGui.GetFrameHeight();
+
+        var pos     = ImGui.GetCursorScreenPos();
+        var clicked = ImGui.InvisibleButton(id, new(width, height));
+        var hovered = ImGui.IsItemHovered();
+        var active  = ImGui.IsItemActive();
+        var draw    = ImGui.GetWindowDrawList();
+        var max     = new Vector2(pos.X + width, pos.Y + height);
+
+        var bg = active ?
+                     NavexTheme.Accent :
+                     hovered ?
+                         NavexTheme.SurfaceHighest :
+                         NavexTheme.SurfaceHigh;
+        var fg = active ?
+                     NavexTheme.OnAccent :
+                     NavexTheme.TextPrimary;
+
+        draw.AddRectFilled(pos, max, ImGui.GetColorU32(bg), 2f * scale);
+        draw.AddRect(pos, max, ImGui.GetColorU32(hovered ? NavexTheme.AccentHover : NavexTheme.Border), 2f * scale, ImDrawFlags.None, 1f);
+
+        using (ImRaii.PushFont(UiBuilder.IconFont))
+        {
+            var iconSize = ImGui.CalcTextSize(iconText);
+            draw.AddText(new(pos.X + framePad.X, pos.Y + ((height - iconSize.Y) * 0.5f)), ImGui.GetColorU32(fg), iconText);
+        }
+
+        draw.AddText(new(pos.X + framePad.X + iconW + gap, pos.Y + ((height - textSize.Y) * 0.5f)), ImGui.GetColorU32(fg), text);
+        return clicked;
     }
 
     private void RefreshCacheSummaryIfNeeded()
@@ -627,11 +995,11 @@ internal sealed class SettingsView
         maxNavLabelWidth = MathF.Max(maxNavLabelWidth, ImGui.CalcTextSize(loc.OpenDebugWindow).X);
         maxNavLabelWidth = MathF.Max(maxNavLabelWidth, ImGui.CalcTextSize(loc.OpenEditorWindow).X);
 
-        var navContentWidth    = maxNavLabelWidth                               + (46f * scale);
-        var headerContentWidth = ImGui.CalcTextSize(loc.DeveloperTools).X       + (12f * scale);
-        var desiredWidth       = MathF.Max(navContentWidth, headerContentWidth) + (18f * scale);
+        var navContentWidth    = maxNavLabelWidth + (46f * scale);
+        var headerContentWidth = ImGui.CalcTextSize(loc.DeveloperTools).X + (16f * scale);
+        var desiredWidth       = MathF.Max(navContentWidth, headerContentWidth) + (20f * scale);
 
-        return MathF.Max(152f * scale, MathF.Ceiling(desiredWidth));
+        return MathF.Max(170f * scale, MathF.Ceiling(desiredWidth));
     }
 
     private static string FormatStatusBadge
@@ -655,7 +1023,7 @@ internal sealed class SettingsView
             return $"{prefix} {loc.Ready}";
         }
 
-        color = NavexTheme.TextSecondary;
+        color = NavexTheme.TextMuted;
         return $"{prefix} {loc.NotReady}";
     }
 

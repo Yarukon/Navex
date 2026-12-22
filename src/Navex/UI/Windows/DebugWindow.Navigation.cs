@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Numerics;
+using System.Text.RegularExpressions;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -15,8 +17,8 @@ internal sealed partial class DebugWindow
 {
     private enum SandboxPlanMode
     {
-        Hybrid,
         GroundOnly,
+        Hybrid,
         FlightOnly
     }
 
@@ -26,12 +28,7 @@ internal sealed partial class DebugWindow
         double         ElapsedMs
     );
 
-    private static readonly string[] SandboxModeNames =
-    [
-        "混合 (Hybrid)",
-        "仅地面 (Ground)",
-        "仅飞行 (Flight)"
-    ];
+    private static readonly float[] SandboxTolerancePresets = [0.05f, 0.50f, 1.50f];
 
     private Vector3         sandboxStart;
     private Vector3         sandboxTarget;
@@ -41,6 +38,7 @@ internal sealed partial class DebugWindow
     private SandboxPlanMode sandboxMode         = SandboxPlanMode.Hybrid;
     private string          sandboxNotice       = string.Empty;
     private int             selectedPreviewStep = -1;
+    private int             stepsViewSelection; // 0 = active path, 1 = preview path (when both exist)
 
     private SandboxPreviewResult?    sandboxPreview;
     private CancellationTokenSource? sandboxCancelSource;
@@ -116,42 +114,87 @@ internal sealed partial class DebugWindow
         }
     }
 
-    private void DrawPathSandboxSection()
+    private void DrawPathAndExecutionSection()
     {
         SyncSandboxSession();
 
+        var scale  = ImGuiHelpers.GlobalScale;
+        var availH = MathF.Max(1f, ImGui.GetContentRegionAvail().Y);
+
+        using var cellPad = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, Vector2.Zero);
+        using var spacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, Vector2.Zero);
+        using var split   = ImRaii.Table("##PathExecSplit", 2, ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.Resizable);
+
+        if (!split)
+            return;
+
+        ImGui.TableSetupColumn("Sandbox", ImGuiTableColumnFlags.WidthStretch, 0.44f);
+        ImGui.TableSetupColumn("Monitor", ImGuiTableColumnFlags.WidthStretch, 0.56f);
+
+        ImGui.TableNextRow();
+        ImGui.TableSetColumnIndex(0);
+
+        using (ImRaii.PushColor(ImGuiCol.ChildBg, NavexTheme.WindowBg))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(16f * scale, 14f * scale)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f * scale, 6f * scale)))
+        {
+            if (ImGui.BeginChild("##SandboxPane", new(0f, availH), false, ImGuiWindowFlags.AlwaysUseWindowPadding))
+                DrawSandboxPane();
+
+            ImGui.EndChild();
+        }
+
+        ImGui.TableSetColumnIndex(1);
+
+        using (ImRaii.PushColor(ImGuiCol.ChildBg, NavexTheme.WindowBg))
+        using (ImRaii.PushStyle(ImGuiStyleVar.WindowPadding, new Vector2(16f * scale, 14f * scale)))
+        using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, new Vector2(8f * scale, 6f * scale)))
+        {
+            if (ImGui.BeginChild("##MonitorPane", new(0f, availH), false, ImGuiWindowFlags.AlwaysUseWindowPadding | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
+                DrawMonitorPane();
+
+            ImGui.EndChild();
+        }
+    }
+
+    private void DrawSandboxPane()
+    {
         var scale     = ImGuiHelpers.GlobalScale;
         var isRunning = Volatile.Read(ref sandboxRunning);
 
-        NavexTheme.DrawCard
-        (
-            "算路参数与快捷坐标",
-            () =>
+        NavexTheme.DrawSectionHeader("算路参数与快捷坐标", "SANDBOX");
+        ImGui.Dummy(new(0f, 6f * scale));
+
+        NavexTheme.DrawToggle("##sb_use_player", "起点始终使用当前位置", ref sandboxUsePlayerStart);
+
+        if (!sandboxUsePlayerStart)
+        {
+            ImGui.Dummy(new(0f, 2f * scale));
+            DrawXYZInputs("##sb_start", "起点坐标", ref sandboxStart);
+
+            if (ImGui.SmallButton("填入当前位置##StartHere"))
+                sandboxStart = worldState.ReferencePosition;
+        }
+
+        ImGui.Dummy(new(0f, 4f * scale));
+        DrawXYZInputs("##sb_target", "终点坐标", ref sandboxTarget);
+
+        ImGui.Dummy(new(0f, 2f * scale));
+        using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(2f * scale, 0f)))
+        using (var quick = ImRaii.Table("##QuickTargetRow", 5, ImGuiTableFlags.None))
+        {
+            if (quick)
             {
-                ImGui.Checkbox("起点始终使用当前位置", ref sandboxUsePlayerStart);
-
-                if (!sandboxUsePlayerStart)
-                {
-                    ImGui.SetNextItemWidth(260f * scale);
-                    ImGui.InputFloat3("起点坐标", ref sandboxStart);
-                    ImGui.SameLine();
-
-                    if (ImGui.SmallButton("填入当前位置##StartHere"))
-                        sandboxStart = worldState.ReferencePosition;
-                }
-
-                ImGui.SetNextItemWidth(260f * scale);
-                ImGui.InputFloat3("终点坐标", ref sandboxTarget);
-
-                if (ImGui.SmallButton("当前位置##TgtHere"))
+                ImGui.TableNextRow();
+                ImGui.TableSetColumnIndex(0);
+                if (ImGui.Button("当前位置##TgtHere", new(-1f, 0f)))
                 {
                     sandboxTarget = worldState.ReferencePosition;
                     sandboxNotice = "已将当前位置填入终点。";
                 }
 
-                ImGui.SameLine();
-
-                if (ImGui.SmallButton("地图标点##TgtFlag"))
+                ImGui.TableSetColumnIndex(1);
+                if (ImGui.Button("地图标点##TgtFlag", new(-1f, 0f)))
                 {
                     var flagStatus = navigationService.TryResolveFlagPoint(out var flagPos, sandboxPreferFlight);
 
@@ -164,9 +207,8 @@ internal sealed partial class DebugWindow
                         sandboxNotice = $"解析地图标点失败：{flagStatus}";
                 }
 
-                ImGui.SameLine();
-
-                if (ImGui.SmallButton("当前目标##TgtTarget"))
+                ImGui.TableSetColumnIndex(2);
+                if (ImGui.Button("当前目标##TgtTarget", new(-1f, 0f)))
                 {
                     if (worldState.Target is { } target)
                     {
@@ -177,9 +219,8 @@ internal sealed partial class DebugWindow
                         sandboxNotice = "当前没有选中目标。";
                 }
 
-                ImGui.SameLine();
-
-                if (ImGui.SmallButton("焦点目标##TgtFocus"))
+                ImGui.TableSetColumnIndex(3);
+                if (ImGui.Button("焦点目标##TgtFocus", new(-1f, 0f)))
                 {
                     if (worldState.FocusTarget is { } focus)
                     {
@@ -190,106 +231,313 @@ internal sealed partial class DebugWindow
                         sandboxNotice = "当前没有设置焦点目标。";
                 }
 
-                ImGui.Spacing();
-
-                var modeIdx = (int)sandboxMode;
-                ImGui.SetNextItemWidth(180f * scale);
-
-                if (ImGui.Combo("算路模式", ref modeIdx, SandboxModeNames, SandboxModeNames.Length))
-                    sandboxMode = (SandboxPlanMode)modeIdx;
-
-                if (sandboxMode == SandboxPlanMode.Hybrid)
+                ImGui.TableSetColumnIndex(4);
+                if (ImGui.Button("剪贴板##TgtClipboard", new(-1f, 0f)))
                 {
-                    ImGui.SameLine();
-                    ImGui.Checkbox("优先飞行", ref sandboxPreferFlight);
-                }
-
-                ImGui.SetNextItemWidth(180f * scale);
-                ImGui.SliderFloat("终点容差", ref sandboxTolerance, 0.01f, 2f, "%.2f m");
-
-                ImGui.Spacing();
-
-                using (ImRaii.Disabled(isRunning || dataStore.Current == null))
-                {
-                    if (NavexTheme.DrawAccentButton("预览算路"))
-                        RunSandboxPlan();
-                }
-
-                ImGui.SameLine();
-
-                if (ImGui.Button("移动到目标"))
-                {
-                    switch (sandboxMode)
+                    if (TryParseClipboardVector3(ImGui.GetClipboardText(), out var parsed))
                     {
-                        case SandboxPlanMode.GroundOnly:
-                            moveExecutor.MoveTo(sandboxTarget, NavigationPlanMode.Ground, sandboxTolerance);
-                            break;
-                        case SandboxPlanMode.FlightOnly:
-                            moveExecutor.MoveTo(sandboxTarget, NavigationPlanMode.Flight, sandboxTolerance);
-                            break;
-                        default:
-                            moveExecutor.MoveTo(sandboxTarget, sandboxPreferFlight, sandboxTolerance);
-                            break;
+                        sandboxTarget = parsed;
+                        sandboxNotice = $"已从剪贴板导入终点：{parsed:F2}";
                     }
+                    else
+                        sandboxNotice = "剪贴板中未找到有效的三维坐标。";
                 }
 
-                ImGui.SameLine();
-
-                if (ImGui.Button("清除预览"))
-                {
-                    ClearSandboxPreview();
-                    sandboxNotice = string.Empty;
-                }
-
-                if (sandboxNotice.Length > 0)
-                {
-                    ImGui.Spacing();
-                    NavexTheme.DrawHelpText(sandboxNotice);
-                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("从剪贴板导入坐标（支持逗号、空格、尖括号、X/Y/Z 或 /nx move 格式）");
             }
-        );
+        }
 
-        var result = Volatile.Read(ref sandboxPreview);
+        ImGui.Dummy(new(0f, 6f * scale));
+        using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+            ImGui.TextUnformatted("算路模式");
 
-        NavexTheme.DrawCard
+        ReadOnlySpan<string> modeLabels = ["仅地面", "混合 Hybrid", "仅飞行"];
+        var modeIdx = (int)sandboxMode;
+
+        if (NavexTheme.DrawSegmentedControl("##sb_mode", modeLabels, ref modeIdx))
+            sandboxMode = (SandboxPlanMode)modeIdx;
+
+        ImGui.Dummy(new(0f, 4f * scale));
+        NavexTheme.DrawGraduatedSliderFloat
         (
-            "算路结果与步骤明细",
-            () =>
-            {
-                if (isRunning)
-                {
-                    ImGui.TextUnformatted("正在计算路径...");
-                    return;
-                }
-
-                if (result == null)
-                {
-                    NavexTheme.DrawHelpText("尚未执行预览算路。");
-                    return;
-                }
-
-                var path = result.Path;
-                var statusColor = path.Succeeded ?
-                                      NavexTheme.Success :
-                                      NavexTheme.Danger;
-                NavexTheme.DrawStatusPill($"状态：{path.Status}", statusColor);
-                ImGui.SameLine();
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted($"步骤数：{path.Steps.Count} | 耗时：{result.ElapsedMs:f2} ms");
-
-                if (path.Succeeded)
-                {
-                    ImGui.SameLine();
-
-                    if (ImGui.SmallButton("直接执行此预览路径"))
-                        moveExecutor.ExecutePath(path);
-                }
-
-                ImGui.Spacing();
-                DrawStepsTable("##SandboxSteps", path.Steps, -1, ref selectedPreviewStep);
-            }
+            "##sb_tol",
+            "终点容差 (m)",
+            ref sandboxTolerance,
+            0.01f,
+            2.00f,
+            "%.2f",
+            SandboxTolerancePresets,
+            "%.2f"
         );
+
+        if (sandboxMode == SandboxPlanMode.Hybrid)
+        {
+            ImGui.Dummy(new(0f, 2f * scale));
+            NavexTheme.DrawToggle("##sb_prefer_fly", "优先飞行", ref sandboxPreferFlight);
+        }
+
+        ImGui.Dummy(new(0f, 8f * scale));
+
+        using (ImRaii.Disabled(isRunning || dataStore.Current == null))
+        {
+            if (NavexTheme.DrawAccentButton("预览算路##sb_preview"))
+                RunSandboxPlan();
+        }
+
+        ImGui.SameLine(0f, 6f * scale);
+
+        if (ImGui.Button("移动到目标##sb_move"))
+        {
+            switch (sandboxMode)
+            {
+                case SandboxPlanMode.GroundOnly:
+                    moveExecutor.MoveTo(sandboxTarget, NavigationPlanMode.Ground, sandboxTolerance);
+                    break;
+                case SandboxPlanMode.FlightOnly:
+                    moveExecutor.MoveTo(sandboxTarget, NavigationPlanMode.Flight, sandboxTolerance);
+                    break;
+                default:
+                    moveExecutor.MoveTo(sandboxTarget, sandboxPreferFlight, sandboxTolerance);
+                    break;
+            }
+        }
+
+        ImGui.SameLine(0f, 6f * scale);
+
+        if (ImGui.Button("清除预览##sb_clear"))
+        {
+            ClearSandboxPreview();
+            sandboxNotice = string.Empty;
+        }
+
+        var preview = Volatile.Read(ref sandboxPreview);
+        if (preview is { Path.Succeeded: true })
+        {
+            ImGui.Dummy(new(0f, 4f * scale));
+
+            if (ImGui.Button("直接执行当前预览路径##sb_exec_preview", new(-1f, 0f)))
+                moveExecutor.ExecutePath(preview.Path);
+        }
+
+        if (isRunning)
+        {
+            ImGui.Dummy(new(0f, 4f * scale));
+            NavexTheme.DrawCalloutBox("正在计算路径...", NavexTheme.AccentHover);
+        }
+        else if (sandboxNotice.Length > 0)
+        {
+            ImGui.Dummy(new(0f, 4f * scale));
+            NavexTheme.DrawCalloutBox(sandboxNotice, NavexTheme.Warning);
+        }
     }
+
+    private void DrawMonitorPane()
+    {
+        var scale      = ImGuiHelpers.GlobalScale;
+        var diag       = moveExecutor.GetDiagnostics();
+        var activePath = moveExecutor.GetActivePath();
+        var preview    = Volatile.Read(ref sandboxPreview);
+
+        var (stateText, stateColor) = diag.State switch
+        {
+            NavigationMoveState.Moving   => ("移动中", NavexTheme.Success),
+            NavigationMoveState.Paused   => ("已暂停", NavexTheme.Warning),
+            NavigationMoveState.Planning => ("算路中", NavexTheme.AccentHover),
+            _ when preview != null       => (preview.Path.Succeeded ? $"预览就绪 · {preview.Path.Steps.Count} 步" : $"预览失败 · {preview.Path.Status}", preview.Path.Succeeded ? NavexTheme.AccentHover : NavexTheme.Danger),
+            _                            => ("空闲", NavexTheme.TextMuted)
+        };
+
+        // Header row with right-aligned status pill
+        using (var hdr = ImRaii.Table("##MonitorHeaderRow", 2, ImGuiTableFlags.None))
+        {
+            if (hdr)
+            {
+                ImGui.TableSetupColumn("Title", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("Pill", ImGuiTableColumnFlags.WidthFixed, ImGui.CalcTextSize(stateText).X + (28f * scale));
+                ImGui.TableNextRow();
+
+                ImGui.TableSetColumnIndex(0);
+                NavexTheme.DrawSectionHeader("移动执行器实时状态", alignToFrame: true);
+
+                ImGui.TableSetColumnIndex(1);
+                NavexTheme.DrawStatusPill(stateText, stateColor);
+            }
+        }
+
+        ImGui.Dummy(new(0f, 4f * scale));
+
+        // 4-column compact KPI bar
+        var displayPath = activePath ?? preview?.Path;
+        var totalDist   = ComputeTotalDistance(displayPath?.Steps);
+        var elapsedText = preview != null ? $"{preview.ElapsedMs:f1} ms" : "—";
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(8f * scale, 6f * scale)))
+        using (var kpi = ImRaii.Table("##MonitorKPI", 4, ImGuiTableFlags.Borders))
+        {
+            if (kpi)
+            {
+                ImGui.TableNextRow();
+
+                ImGui.TableSetColumnIndex(0);
+                using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+                    ImGui.TextUnformatted("执行进度");
+                ImGui.TextUnformatted($"{diag.CurrentStepIndex} / {diag.TotalStepCount} 步");
+
+                ImGui.TableSetColumnIndex(1);
+                using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+                    ImGui.TextUnformatted("当前动作 / 跳跃");
+                ImGui.TextUnformatted($"{diag.CurrentAction?.ToString() ?? "待命"} · {diag.JumpPhase}");
+
+                ImGui.TableSetColumnIndex(2);
+                using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+                    ImGui.TextUnformatted("算路耗时 / 总距离");
+                using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.AccentHover))
+                    ImGui.TextUnformatted($"{elapsedText} · {totalDist:f1} m");
+
+                ImGui.TableSetColumnIndex(3);
+                using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+                    ImGui.TextUnformatted("重试计数");
+                ImGui.TextUnformatted($"卡{diag.StuckRetryCount} / 起{diag.TakeoffFailCount} / 跳{diag.JumpFailCount}");
+            }
+        }
+
+        if (diag is { State: NavigationMoveState.Moving, StuckThresholdSeconds: > 0f })
+        {
+            ImGui.Dummy(new(0f, 3f * scale));
+            var ratio = Math.Clamp((float)(diag.StuckElapsedSeconds / diag.StuckThresholdSeconds), 0f, 1f);
+            ImGui.ProgressBar(ratio, new(-1f, 0f), $"卡死判定计时：{diag.StuckElapsedSeconds:f2}s / {diag.StuckThresholdSeconds:f1}s");
+        }
+
+        ImGui.Dummy(new(0f, 10f * scale));
+
+        var hasActive  = activePath is { Steps.Count: > 0 };
+        var hasPreview = preview is { Path.Steps.Count: > 0 };
+        var showActive = hasActive && (!hasPreview || stepsViewSelection == 0);
+
+        var shownSteps = showActive ?
+                             activePath?.Steps :
+                             preview?.Path.Steps;
+        var modeTag = showActive ?
+                          $"ACTIVE · {shownSteps?.Count ?? 0} WAYPOINTS" :
+                          hasPreview ?
+                              $"PREVIEW · {shownSteps?.Count ?? 0} WAYPOINTS" :
+                              "EMPTY";
+
+        NavexTheme.DrawSectionHeader("路径步骤明细（预览与执行共用）", modeTag);
+
+        if (hasActive && hasPreview)
+        {
+            ImGui.Dummy(new(0f, 2f * scale));
+            ReadOnlySpan<string> viewTabs = ["执行中路径", "沙盒预览路径"];
+            NavexTheme.DrawSegmentedControl("##steps_view_sel", viewTabs, ref stepsViewSelection, 220f * scale);
+        }
+
+        ImGui.Dummy(new(0f, 4f * scale));
+
+        if (shownSteps == null || shownSteps.Count == 0)
+        {
+            NavexTheme.DrawCalloutBox("当前没有正在执行或预览的路径。在左侧点击「预览算路」或「移动到目标」开始。", NavexTheme.TextMuted);
+            return;
+        }
+
+        var dummySelected = -1;
+        var tableHeight   = MathF.Max(120f * scale, ImGui.GetContentRegionAvail().Y);
+
+        if (showActive)
+            DrawStepsTable("##ActiveMoveSteps", shownSteps, diag.CurrentStepIndex, false, ref dummySelected, tableHeight);
+        else
+            DrawStepsTable("##SandboxSteps", shownSteps, -1, true, ref selectedPreviewStep, tableHeight);
+    }
+
+    private static void DrawXYZInputs
+    (
+        string      id,
+        string      label,
+        ref Vector3 value
+    )
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+
+        using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+            ImGui.TextUnformatted(label);
+
+        using var cellPad = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(2f * scale, 0f));
+        using var table   = ImRaii.Table(id, 3, ImGuiTableFlags.None);
+
+        if (!table)
+            return;
+
+        ImGui.TableNextRow();
+
+        ImGui.TableSetColumnIndex(0);
+        using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+            ImGui.TextUnformatted("X");
+        ImGui.SetNextItemWidth(-1f);
+        ImGui.InputFloat("##x", ref value.X, 0f, 0f, "%.3f");
+
+        ImGui.TableSetColumnIndex(1);
+        using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+            ImGui.TextUnformatted("Y");
+        ImGui.SetNextItemWidth(-1f);
+        ImGui.InputFloat("##y", ref value.Y, 0f, 0f, "%.3f");
+
+        ImGui.TableSetColumnIndex(2);
+        using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+            ImGui.TextUnformatted("Z");
+        ImGui.SetNextItemWidth(-1f);
+        ImGui.InputFloat("##z", ref value.Z, 0f, 0f, "%.3f");
+    }
+
+    private static float ComputeTotalDistance
+    (
+        IReadOnlyList<NavigationStep>? steps
+    )
+    {
+        if (steps == null || steps.Count == 0)
+            return 0f;
+
+        var total = 0f;
+        for (var i = 0; i < steps.Count; ++i)
+            total += Vector3.Distance(steps[i].Start, steps[i].End);
+
+        return total;
+    }
+
+    private static bool TryParseClipboardVector3
+    (
+        string?     text,
+        out Vector3 result
+    )
+    {
+        result = default;
+
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+
+        var normalized = AxisPrefixRegex().Replace(text, " ");
+        var matches    = FloatNumberRegex().Matches(normalized);
+
+        if (matches.Count < 3)
+            return false;
+
+        if (!float.TryParse(matches[0].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) ||
+            !float.TryParse(matches[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var y) ||
+            !float.TryParse(matches[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var z))
+            return false;
+
+        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))
+            return false;
+
+        result = new(x, y, z);
+        return true;
+    }
+
+    [GeneratedRegex(@"(?<![A-Za-z])[XYZxyz]\s*[:=]?(?=\s*[-+]?(?:\d|\.\d))")]
+    private static partial Regex AxisPrefixRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9_])[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")]
+    private static partial Regex FloatNumberRegex();
 
     private void RunSandboxPlan()
     {
@@ -346,105 +594,35 @@ internal sealed partial class DebugWindow
         );
     }
 
-    private void DrawMoveMonitorSection()
-    {
-        var diag = moveExecutor.GetDiagnostics();
-
-        NavexTheme.DrawCard
-        (
-            "移动执行器实时状态",
-            () =>
-            {
-                var (stateText, stateColor) = diag.State switch
-                {
-                    NavigationMoveState.Moving   => ("移动中", NavexTheme.Success),
-                    NavigationMoveState.Paused   => ("已暂停", NavexTheme.Warning),
-                    NavigationMoveState.Planning => ("算路中", NavexTheme.AccentHover),
-                    _                            => ("空闲", NavexTheme.TextSecondary)
-                };
-
-                NavexTheme.DrawStatusPill(stateText, stateColor);
-                ImGui.SameLine();
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted($"步骤：{diag.CurrentStepIndex} / {diag.TotalStepCount} | 剩余航点：{diag.RemainingWaypointCount}");
-
-                ImGui.Spacing();
-                ImGui.TextUnformatted($"当前动作：{diag.CurrentAction?.ToString() ?? "<无>"} | 跳跃阶段：{diag.JumpPhase}");
-                ImGui.TextUnformatted($"重试计数：卡死 {diag.StuckRetryCount} | 起飞失败 {diag.TakeoffFailCount} | 跳跃失败 {diag.JumpFailCount}");
-
-                if (diag is
-                    {
-                        State: NavigationMoveState.Moving,
-                        StuckThresholdSeconds: > 0f
-                    })
-                {
-                    var ratio = Math.Clamp((float)(diag.StuckElapsedSeconds / diag.StuckThresholdSeconds), 0f, 1f);
-                    ImGui.ProgressBar(ratio, new(-1f, 0f), $"卡死判定计时：{diag.StuckElapsedSeconds:f2}s / {diag.StuckThresholdSeconds:f1}s");
-                }
-
-                ImGui.Spacing();
-
-                if (ImGui.Button
-                    (
-                        diag.MovementAllowed ?
-                            "暂停移动" :
-                            "恢复移动"
-                    ))
-                    moveExecutor.MovementAllowed = !moveExecutor.MovementAllowed;
-
-                ImGui.SameLine();
-
-                if (NavexTheme.DrawDangerButton("停止并清空路径"))
-                    moveExecutor.Stop();
-            }
-        );
-
-        NavexTheme.DrawCard
-        (
-            "当前执行路径步骤",
-            () =>
-            {
-                var activePath = moveExecutor.GetActivePath();
-
-                if (activePath             == null ||
-                    activePath.Steps.Count == 0)
-                {
-                    NavexTheme.DrawHelpText("当前没有正在执行的路径。");
-                    return;
-                }
-
-                var dummySelected = -1;
-                DrawStepsTable("##ActiveMoveSteps", activePath.Steps, diag.CurrentStepIndex, ref dummySelected);
-            }
-        );
-    }
-
     private static void DrawStepsTable
     (
         string                        tableID,
         IReadOnlyList<NavigationStep> steps,
         int                           activeIndex,
-        ref int                       selectedIndex
+        bool                          isPreview,
+        ref int                       selectedIndex,
+        float                         height
     )
     {
         var scale = ImGuiHelpers.GlobalScale;
-        using var table = ImRaii.Table
+        using var cellPad = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(8f * scale, 5f * scale));
+        using var table   = ImRaii.Table
         (
             tableID,
             5,
             ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.Resizable,
-            new(0f, 240f * scale)
+            new(0f, height)
         );
 
         if (!table)
             return;
 
         ImGui.TableSetupScrollFreeze(0, 1);
-        ImGui.TableSetupColumn("#",  ImGuiTableColumnFlags.WidthFixed, 38f * scale);
-        ImGui.TableSetupColumn("动作", ImGuiTableColumnFlags.WidthFixed, 82f * scale);
-        ImGui.TableSetupColumn("起点", ImGuiTableColumnFlags.WidthStretch);
-        ImGui.TableSetupColumn("终点", ImGuiTableColumnFlags.WidthStretch);
-        ImGui.TableSetupColumn("距离", ImGuiTableColumnFlags.WidthFixed, 68f * scale);
+        ImGui.TableSetupColumn("#", ImGuiTableColumnFlags.WidthFixed, 38f * scale);
+        ImGui.TableSetupColumn("路径动作", ImGuiTableColumnFlags.WidthFixed, 118f * scale);
+        ImGui.TableSetupColumn("航点坐标 (X, Y, Z)", ImGuiTableColumnFlags.WidthStretch);
+        ImGui.TableSetupColumn("分段距离", ImGuiTableColumnFlags.WidthFixed, 76f * scale);
+        ImGui.TableSetupColumn("状态", ImGuiTableColumnFlags.WidthFixed, 68f * scale);
         ImGui.TableHeadersRow();
 
         for (var i = 0; i < steps.Count; ++i)
@@ -453,14 +631,10 @@ internal sealed partial class DebugWindow
             var dist = Vector3.Distance(step.Start, step.End);
 
             ImGui.TableNextRow();
-
             ImGui.TableSetColumnIndex(0);
-            var isSelected = i == selectedIndex;
-            var label = i == activeIndex ?
-                            $"> {i}" :
-                            i.ToString();
 
-            if (ImGui.Selectable($"{label}##step_{i}", isSelected, ImGuiSelectableFlags.SpanAllColumns))
+            var isSelected = i == selectedIndex;
+            if (ImGui.Selectable($"{i + 1:D2}##step_{i}", isSelected, ImGuiSelectableFlags.SpanAllColumns))
             {
                 selectedIndex = isSelected ?
                                     -1 :
@@ -471,13 +645,39 @@ internal sealed partial class DebugWindow
             ImGui.TextUnformatted(step.Action.ToString());
 
             ImGui.TableSetColumnIndex(2);
-            ImGui.TextUnformatted($"{step.Start:f2}");
+            using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextSecondary))
+                ImGui.TextUnformatted($"{step.End.X:F2}, {step.End.Y:F2}, {step.End.Z:F2}");
 
             ImGui.TableSetColumnIndex(3);
-            ImGui.TextUnformatted($"{step.End:f2}");
+            ImGui.TextUnformatted($"{dist:F1} m");
 
             ImGui.TableSetColumnIndex(4);
-            ImGui.TextUnformatted($"{dist:f2} m");
+            string  statusText;
+            Vector4 statusColor;
+
+            if (isPreview)
+            {
+                statusText  = isSelected ? "高亮" : "待执行";
+                statusColor = isSelected ? NavexTheme.AccentHover : NavexTheme.TextMuted;
+            }
+            else if (i < activeIndex)
+            {
+                statusText  = "已完成";
+                statusColor = NavexTheme.Success;
+            }
+            else if (i == activeIndex)
+            {
+                statusText  = "执行中";
+                statusColor = NavexTheme.AccentHover;
+            }
+            else
+            {
+                statusText  = "待执行";
+                statusColor = NavexTheme.TextMuted;
+            }
+
+            using (ImRaii.PushColor(ImGuiCol.Text, statusColor))
+                ImGui.TextUnformatted(statusText);
         }
     }
 }

@@ -5,6 +5,7 @@ using System.Text;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Hooking;
 using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
@@ -87,9 +88,10 @@ public unsafe partial class DebugGameCollision
 
     public void Draw()
     {
-        var hook = _raycastHook?.IsEnabled ?? false;
+        var scale = ImGuiHelpers.GlobalScale;
+        var hook  = _raycastHook?.IsEnabled ?? false;
 
-        if (ImGui.Checkbox("记录射线检测 (Raycasts)", ref hook))
+        if (NavexTheme.DrawToggle("##bgc_raycast", "记录射线检测 (Raycasts)", ref hook))
         {
             if (hook)
             {
@@ -100,7 +102,10 @@ public unsafe partial class DebugGameCollision
                 _raycastHook?.Disable();
         }
 
-        ImGui.SameLine();
+        ImGui.SameLine(0f, 12f * scale);
+        NavexTheme.DrawToggle("##bgc_auto_refresh", "每帧自动刷新", ref _autoRefreshInfo);
+
+        ImGui.SameLine(0f, 12f * scale);
 
         if (ImGui.Button("刷新碰撞快照"))
         {
@@ -108,15 +113,45 @@ public unsafe partial class DebugGameCollision
             _infoInitialized = true;
         }
 
-        ImGui.SameLine();
-        ImGui.Checkbox("每帧自动刷新", ref _autoRefreshInfo);
-
-        if (_savedHit != null && ImGui.Button("重置记录的射线检测命中"))
-            _savedHit = null;
+        if (_savedHit != null)
+        {
+            ImGui.SameLine(0f, 6f * scale);
+            if (ImGui.Button("重置射线命中"))
+                _savedHit = null;
+        }
 
         var module = Framework.Instance()->BGCollisionModule;
-        ImGui.TextUnformatted($"模块：{(nint)module:X}->{(nint)module->SceneManager:X} ({module->SceneManager->NumScenes} 个场景，{module->LoadInProgressCounter} 次加载)");
-        ImGui.TextUnformatted($"流式加载 (Streaming)：{SphereStr(module->ForcedStreamingSphere)} / {SphereStr(module->SceneManager->StreamingSphere)}");
+        ImGui.Dummy(new(0f, 4f * scale));
+
+        using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(10f * scale, 5f * scale)))
+        using (var info = ImRaii.Table("##BGCSummaryBar", 2, ImGuiTableFlags.Borders))
+        {
+            if (info)
+            {
+                ImGui.TableSetupColumn("Module", ImGuiTableColumnFlags.WidthStretch, 0.52f);
+                ImGui.TableSetupColumn("Streaming", ImGuiTableColumnFlags.WidthStretch, 0.48f);
+                ImGui.TableNextRow();
+
+                ImGui.TableSetColumnIndex(0);
+                using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+                    ImGui.TextUnformatted("模块指针 ");
+                ImGui.SameLine(0f, 4f * scale);
+                using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.AccentHover))
+                    ImGui.TextUnformatted($"{(nint)module:X} -> {(nint)module->SceneManager:X}");
+                ImGui.SameLine(0f, 6f * scale);
+                using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextSecondary))
+                    ImGui.TextUnformatted($"({module->SceneManager->NumScenes} 场景 · {module->LoadInProgressCounter} 加载)");
+
+                ImGui.TableSetColumnIndex(1);
+                using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.TextMuted))
+                    ImGui.TextUnformatted("流式加载 ");
+                ImGui.SameLine(0f, 4f * scale);
+                using (ImRaii.PushColor(ImGuiCol.Text, NavexTheme.AccentHover))
+                    ImGui.TextUnformatted($"{SphereStr(module->ForcedStreamingSphere)} / {SphereStr(module->SceneManager->StreamingSphere)}");
+            }
+        }
+
+        ImGui.Dummy(new(0f, 4f * scale));
 
         if (_autoRefreshInfo ||
             !_infoInitialized)
