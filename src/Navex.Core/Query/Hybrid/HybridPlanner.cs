@@ -39,6 +39,8 @@ public sealed class HybridPlanner
 
     private const float LAND_DIRECT_MAX_HORIZ_SQ = 1.5f * 1.5f;
 
+    private const float LAND_DIRECT_START_MAX_HORIZ_SQ = 2.0f * 2.0f;
+
     private const float DIVE_ENTRY_CLEARANCE_Y = 1.0f;
 
     private const float DIVE_EXIT_APPROACH_OFFSET_Y = 1.5f;
@@ -802,6 +804,48 @@ public sealed class HybridPlanner
 
         var airStart = request.Start;
         var airEnd   = request.Destination;
+
+        if (request.StartInFlight == true &&
+            !needTakeoff                  &&
+            needLand)
+        {
+            var sdx              = request.Start.X - landTarget.X;
+            var sdz              = request.Start.Z - landTarget.Z;
+            var startLandHorizSq = (sdx * sdx) + (sdz * sdz);
+            var startLandDy      = request.Start.Y - landTarget.Y;
+
+            if (startLandHorizSq <= LAND_DIRECT_START_MAX_HORIZ_SQ &&
+                startLandDy      >= -LAND_BELOW_GROUND_MARGIN      &&
+                startLandDy      <= LAND_APPROACH_Y + 1.0f         &&
+                (request.Avoidance is not { IsActive: true } avoid ||
+                 !FlightSpatialQuery.SegmentIntersectsSphere(request.Start, landTarget, avoid.Center, avoid.Radius)) &&
+                FindCeilingAwareAirPoint(flight, landTarget, LAND_APPROACH_Y, surfaceFloor) is { } directApproach)
+            {
+                var adx = directApproach.X - landTarget.X;
+                var adz = directApproach.Z - landTarget.Z;
+
+                if ((adx * adx) + (adz * adz) <= LAND_DIRECT_MAX_HORIZ_SQ)
+                {
+                    var directStartAir = !flight.Volume.IsSolidWorld(request.Start) ?
+                                             request.Start :
+                                             FindCeilingAwareAirPoint(flight, request.Start, LAND_APPROACH_Y, surfaceFloor);
+
+                    if (directStartAir is { } validStartAir &&
+                        FlightSpatialQuery.HasLineOfSight(flight.Volume, validStartAir, directApproach, request.Avoidance, cancel, surfaceFloor))
+                    {
+                        return new
+                        (
+                            PathfindStatus.Complete,
+                            NavigationMode.Flight,
+                            request.Destination,
+                            landTarget,
+                            request.DestinationTolerance,
+                            [new(NavigationActionKind.Land, request.Start, landTarget, request.DestinationTolerance)]
+                        );
+                    }
+                }
+            }
+        }
 
         if (needTakeoff)
         {

@@ -760,6 +760,97 @@ public sealed class NavigationEngineTests
     }
 
     [Fact]
+    public void GroundNavBuilderKeepsBeveledCurbAboveBuriedSteepSkirtConnected()
+    {
+        const ulong curbMat = 0x7006UL;
+        var         flags   = CollisionMaterial.GetFlags(curbMat);
+        var         scene   = new BuildScene();
+
+        scene.Meshes.Add("terrain", CreateQuadMesh(MeshType.Terrain, -72f, -52f, 144f, 164f, 305.566f, 0x7001UL));
+        scene.Meshes.Add("courtyard", CreateQuadMesh(MeshType.FileMesh, -72f, -52f, 144f, 164f, 305.935f, 0x7004UL));
+
+        var curbPart = new MeshPart
+        {
+            Vertices =
+            [
+                new(-95.07f, 301.057f, 100.71f), // 0
+                new(-62.39f, 306.007f, 151.29f), // 1
+                new(-90.52f, 306.007f, 102.61f), // 2
+                new(-89.85f, 306.570f, 102.89f), // 3
+                new(-65.26f, 301.057f, 152.29f), // 4
+                new(-61.96f, 306.570f, 151.14f), // 5
+                new(-66.42f, 306.570f, 118.40f), // 6
+                new(-35.88f, 306.570f, 171.24f), // 7
+                new(-34.25f, 306.007f, 199.96f), // 8
+                new(-34.08f, 306.570f, 199.38f), // 9
+                new(-35.45f, 301.057f, 203.87f)  // 10
+            ],
+            Primitives =
+            [
+                // 58.9-deg buried steep skirt
+                new(0, 1, 2, flags, curbMat),
+                new(4, 1, 0, flags, curbMat),
+                new(1, 4, 8, flags, curbMat),
+                new(8, 4, 10, flags, curbMat),
+                // 51.8-deg walkable bevel
+                new(1, 3, 2, flags, curbMat),
+                new(5, 3, 1, flags, curbMat),
+                new(1, 9, 5, flags, curbMat),
+                new(8, 9, 1, flags, curbMat),
+                // Flat upper platform
+                new(5, 6, 3, flags, curbMat),
+                new(7, 6, 5, flags, curbMat),
+                new(7, 5, 9, flags, curbMat)
+            ],
+            LocalBounds = new(new(-95.07f, 301.057f, 100.71f), new(-34.08f, 306.570f, 203.87f))
+        };
+        var curb = new Mesh
+        {
+            MeshType    = MeshType.FileMesh,
+            LocalBounds = curbPart.LocalBounds
+        };
+        curb.Parts.Add(curbPart);
+        curb.Instances.Add(new(10, Matrix4x3.Identity, curbPart.LocalBounds, curbMat, PrimitiveFlags.None, PrimitiveFlags.None));
+        scene.Meshes.Add("g3f2-curb", curb);
+
+        var opts = new Navex.Core.Build.Abstractions.GroundBuildOptions
+        {
+            GenerateDropDownLinks   = false,
+            GenerateUpwardJumpLinks = false
+        };
+        var data = new GroundNavBuilder().Build("test-g3f2-beveled-curb", scene, opts);
+
+        try
+        {
+            var query   = new GroundSpatialQuery();
+            var planner = new GroundPlanner();
+            var from    = new Vector3(-62.23f, 305.93f, 154.27f);
+            var to      = new Vector3(-58.0f, 306.57f, 151.5f);
+
+            Assert.True(query.IsConnected(data, from, to));
+
+            var path = planner.Plan(data, LogicalLinkSet.Empty, new(from, to));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.NotEmpty(path.Steps);
+
+            var totalXZ = 0f;
+
+            foreach (var step in path.Steps)
+            {
+                var dx = step.End.X - step.Start.X;
+                var dz = step.End.Z - step.Start.Z;
+                totalXZ += MathF.Sqrt((dx * dx) + (dz * dz));
+            }
+
+            Assert.True(totalXZ <= 7.0f, $"Expected direct path across beveled curb (<=7.0m), got {totalXZ:F2}m");
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
     public void GroundNavBuilderGeneratesSafeDropDownShortcutLink()
     {
         var options = new Navex.Core.Build.Abstractions.GroundBuildOptions
@@ -1922,6 +2013,35 @@ public sealed class NavigationEngineTests
             Assert.True(surfaceSwimPath.Succeeded, $"Surface(swim)->cave failed: {surfaceSwimPath.Status}");
             Assert.Contains(surfaceSwimPath.Steps, step => step.Action == NavigationActionKind.EnterDive);
             Assert.Equal(NavigationActionKind.DiveMove, surfaceSwimPath.Steps[^1].Action);
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void HybridPlannerCloseLowFlightToGroundLandsDirectlyWithoutClimbing()
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, 675f, 705f, 195f, 225f, 10.29f, 0x7002UL));
+
+        var groundData = new GroundNavBuilder().Build("test-close-low-land", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-close-low-land", scene, new());
+
+        try
+        {
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-close-low-land", groundData, flightData, LogicalLinkSet.Empty);
+            var from          = new Vector3(689.62f, 10.66f, 211.93f);
+            var to            = new Vector3(689.89f, 10.34f, 210.91f);
+
+            var path = hybridPlanner.Plan(navData, new(from, to, true, 0f, AllowGroundFallback: true, StartInFlight: true));
+
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Single(path.Steps);
+            Assert.Equal(NavigationActionKind.Land, path.Steps[0].Action);
+            Assert.InRange(path.FinalDestination.Y, 10.2f, 10.4f);
         }
         finally
         {

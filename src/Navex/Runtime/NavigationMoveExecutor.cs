@@ -62,6 +62,8 @@ public sealed class NavigationMoveExecutor
 
     private const float LAND_APPROACH_ALTITUDE = 1.5f;
 
+    private const float LAND_DIRECT_DESCEND_HORIZ_SQ = 1.5f * 1.5f;
+
     private const float LAND_DESCEND_OFFSET = 1.5f;
 
     private const float LAND_CONTACT_MAX_DY = 0.65f;
@@ -1707,14 +1709,15 @@ public sealed class NavigationMoveExecutor
 
             if (step.Action == NavigationActionKind.Land)
             {
-                if (horizSq > 1f)
+                if (horizSq > LAND_DIRECT_DESCEND_HORIZ_SQ)
                 {
                     landContactTimestamp = 0;
                     target.Y             = MathF.Max(currentPos.Y, target.Y + LAND_APPROACH_ALTITUDE);
                 }
                 else
                 {
-                    if (currentPos.Y <= step.End.Y + LAND_CONTACT_MAX_DY)
+                    if (horizSq <= 1f &&
+                        currentPos.Y <= step.End.Y + LAND_CONTACT_MAX_DY)
                     {
                         if (landContactTimestamp == 0)
                             landContactTimestamp = Stopwatch.GetTimestamp();

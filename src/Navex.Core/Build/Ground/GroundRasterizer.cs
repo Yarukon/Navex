@@ -16,6 +16,8 @@ internal static class GroundRasterizer
 
     internal const int WALL_ABOVE_GROUND_AREA = 62;
 
+    private const int WALL_FLUSH_MAX_DELTA_VOXELS = 1;
+
     public readonly record struct TileJob
     (
         MeshPart     Part,
@@ -993,8 +995,16 @@ internal static class GroundRasterizer
             if (hiArea is STEEP_WALL_AREA or WALL_ABOVE_GROUND_AREA)
                 return WALL_ABOVE_GROUND_AREA;
 
-            if (hiArea is (int)NavmeshArea.Ground or GROUND_WITH_WALL_AREA)
+            if (hiArea == GROUND_WITH_WALL_AREA)
                 return GROUND_WITH_WALL_AREA;
+
+            if (hiArea == (int)NavmeshArea.Ground)
+            {
+                return loArea is STEEP_WALL_AREA or WALL_ABOVE_GROUND_AREA &&
+                       Math.Abs(diff) <= WALL_FLUSH_MAX_DELTA_VOXELS ?
+                           GROUND_WITH_WALL_AREA :
+                           (int)NavmeshArea.Ground;
+            }
 
             return loArea == WALL_ABOVE_GROUND_AREA ?
                        WALL_ABOVE_GROUND_AREA :
