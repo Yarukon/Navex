@@ -1356,6 +1356,231 @@ public sealed class NavigationEngineTests
     }
 
     [Fact]
+    public void GroundPlannerJumpsOverMediumTableInsteadOfModerateDetour()
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.FileMesh, 2f, 40f, 2f, 28f, 50f, 0x7005UL));
+        scene.Meshes.Add("table", CreateBoxMesh(MeshType.FileMesh, new(10f, 49f, 10f), new(13f, 51f, 18f), 0x7005UL));
+
+        var data = new GroundNavBuilder().Build("test-jump-medium-table", scene, new());
+
+        try
+        {
+            var planner = new GroundPlanner();
+
+            // 1. Distant start, goal close behind medium table -> jump + drop instead of walking around
+            var overPath = planner.Plan(data, LogicalLinkSet.Empty, new(new(33f, 50.2f, 14f), new(7f, 50.2f, 14f)));
+            Assert.Equal(PathfindStatus.Complete, overPath.Status);
+            Assert.Contains(overPath.Steps, step => step.Action == NavigationActionKind.Jump);
+            Assert.Contains(overPath.Steps, step => step.Action == NavigationActionKind.Drop);
+
+            // 2. Unobstructed straight path beside table -> stay on ground without jumping
+            var besidePath = planner.Plan(data, LogicalLinkSet.Empty, new(new(19f, 50.2f, 22f), new(3f, 50.2f, 22f)));
+            Assert.Equal(PathfindStatus.Complete, besidePath.Status);
+            Assert.DoesNotContain(besidePath.Steps, step => step.Action == NavigationActionKind.Jump);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundNavBuilderGeneratesPerpendicularLinksOnRotatedTable()
+    {
+        const float angleRad = 35f * (MathF.PI / 180f);
+        var         cosA     = MathF.Cos(angleRad);
+        var         sinA     = MathF.Sin(angleRad);
+        var         center   = new Vector3(24f, 0f, 24f);
+
+        Vector3 RotateY(float x, float y, float z) =>
+            new
+            (
+                center.X + (x * cosA) - (z * sinA),
+                center.Y + y,
+                center.Z + (x * sinA) + (z * cosA)
+            );
+
+        const ulong mat   = 0x7005UL;
+        var         flags = CollisionMaterial.GetFlags(mat);
+        var         verts = new[]
+        {
+            RotateY(-1.5f, -1f, -4.5f),
+            RotateY( 1.5f, -1f, -4.5f),
+            RotateY( 1.5f, -1f,  4.5f),
+            RotateY(-1.5f, -1f,  4.5f),
+            RotateY(-1.5f,  1f, -4.5f),
+            RotateY( 1.5f,  1f, -4.5f),
+            RotateY( 1.5f,  1f,  4.5f),
+            RotateY(-1.5f,  1f,  4.5f)
+        };
+        var part = new MeshPart
+        {
+            Vertices = [.. verts],
+            Primitives =
+            [
+                // top
+                new(4, 6, 5, flags, mat),
+                new(4, 7, 6, flags, mat),
+                // bottom
+                new(0, 1, 2, flags, mat),
+                new(0, 2, 3, flags, mat),
+                // left (-X)
+                new(0, 3, 7, flags, mat),
+                new(0, 7, 4, flags, mat),
+                // right (+X)
+                new(1, 5, 6, flags, mat),
+                new(1, 6, 2, flags, mat),
+                // back (-Z)
+                new(0, 4, 5, flags, mat),
+                new(0, 5, 1, flags, mat),
+                // front (+Z)
+                new(3, 2, 6, flags, mat),
+                new(3, 6, 7, flags, mat)
+            ],
+            LocalBounds = ComputeBounds(verts)
+        };
+        var table = new Mesh
+        {
+            MeshType    = MeshType.FileMesh,
+            LocalBounds = part.LocalBounds
+        };
+        table.Parts.Add(part);
+        table.Instances.Add(new(21, Matrix4x3.Identity, part.LocalBounds, mat, PrimitiveFlags.None, PrimitiveFlags.None));
+
+        var scene = new BuildScene();
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.FileMesh, 4f, 44f, 4f, 44f, 0f, mat));
+        scene.Meshes.Add("rotated-table", table);
+
+        var data = new GroundNavBuilder().Build("test-rotated-table-links", scene, new());
+
+        try
+        {
+            Assert.True(data.GeneratedUpwardJumpLinkCount > 0, "Expected rotated table to generate upward jump links");
+            Assert.True(data.GeneratedDropDownLinkCount > 0, "Expected rotated table to generate drop-down links");
+
+            var minAlignCos = MathF.Cos(15f * (MathF.PI / 180f));
+            var linkCount   = 0;
+
+            for (var ti = 0; ti < data.Mesh.GetMaxTiles(); ++ti)
+            {
+                var tile = data.Mesh.GetTile(ti);
+
+                if (tile.data == null || tile.data.offMeshCons == null || tile.data.header.offMeshConCount <= 0)
+                    continue;
+
+                for (var li = 0; li < tile.data.header.offMeshConCount; ++li)
+                {
+                    ref readonly var con = ref tile.data.offMeshCons[li];
+                    var dx  = con.pos[1].X - con.pos[0].X;
+                    var dz  = con.pos[1].Z - con.pos[0].Z;
+                    var len = MathF.Sqrt((dx * dx) + (dz * dz));
+
+                    Assert.True(len > 1e-3f, $"Degenerate off-mesh link length: {len}");
+
+                    var ux       = dx / len;
+                    var uz       = dz / len;
+                    var dotAxis1 = (ux * cosA) + (uz * sinA);
+                    var dotAxis2 = (-ux * sinA) + (uz * cosA);
+                    var align    = MathF.Max(MathF.Abs(dotAxis1), MathF.Abs(dotAxis2));
+
+                    Assert.True(align >= minAlignCos, $"Expected perpendicular link to rotated table normals, got align={align:F3} for dir=({ux:F2}, {uz:F2})");
+                    linkCount++;
+                }
+            }
+
+            Assert.True(linkCount > 0);
+
+            var planner = new GroundPlanner();
+            var from    = new Vector3(center.X - (6f * cosA), 0.2f, center.Z - (6f * sinA));
+            var to      = new Vector3(center.X + (6f * cosA), 0.2f, center.Z + (6f * sinA));
+            var path    = planner.Plan(data, LogicalLinkSet.Empty, new(from, to));
+
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Contains(path.Steps, step => step.Action == NavigationActionKind.Jump);
+            Assert.Contains(path.Steps, step => step.Action == NavigationActionKind.Drop);
+        }
+        finally
+        {
+            data.Release();
+        }
+
+        static AABB ComputeBounds(ReadOnlySpan<Vector3> points)
+        {
+            var min = new Vector3(float.PositiveInfinity);
+            var max = new Vector3(float.NegativeInfinity);
+
+            foreach (var p in points)
+            {
+                min = Vector3.Min(min, p);
+                max = Vector3.Max(max, p);
+            }
+
+            return new(min, max);
+        }
+    }
+
+    [Fact]
+    public void GroundNavBuilderRejectsWideChasmUpwardJumpLinks()
+    {
+        var options = new Navex.Core.Build.Abstractions.GroundBuildOptions
+        {
+            GenerateDropDownLinks   = false,
+            GenerateUpwardJumpLinks = true
+        };
+
+        // 1. Wide chasm (2.5m open gap -> 3.5m eroded gap): must NOT generate long sideways chasm jumps.
+        var chasmScene = new BuildScene();
+        chasmScene.Meshes.Add("lower", CreateBoxMesh(MeshType.FileMesh, new(2f, -1f, 4f), new(10f, 0f, 20f), 0x7005UL));
+        chasmScene.Meshes.Add("upper", CreateBoxMesh(MeshType.FileMesh, new(12.5f, -1f, 4f), new(22f, 0.8f, 20f), 0x7005UL));
+
+        var chasmData = new GroundNavBuilder().Build("test-wide-chasm-up", chasmScene, options);
+
+        try
+        {
+            Assert.Equal(0, chasmData.GeneratedUpwardJumpLinkCount);
+        }
+        finally
+        {
+            chasmData.Release();
+        }
+
+        // 2. Normal adjacent 0.8m ledge: must still generate compact upward jump links (<= 2.60m XZ).
+        var ledgeScene = new BuildScene();
+        ledgeScene.Meshes.Add("lower", CreateBoxMesh(MeshType.FileMesh, new(2f, -1f, 4f), new(10f, 0f, 20f), 0x7005UL));
+        ledgeScene.Meshes.Add("upper", CreateBoxMesh(MeshType.FileMesh, new(10f, -1f, 4f), new(22f, 0.8f, 20f), 0x7005UL));
+
+        var ledgeData = new GroundNavBuilder().Build("test-normal-ledge-up", ledgeScene, options);
+
+        try
+        {
+            Assert.True(ledgeData.GeneratedUpwardJumpLinkCount > 0, "Expected adjacent 0.8m ledge to generate upward jump links");
+
+            for (var ti = 0; ti < ledgeData.Mesh.GetMaxTiles(); ++ti)
+            {
+                var tile = ledgeData.Mesh.GetTile(ti);
+
+                if (tile.data == null || tile.data.offMeshCons == null || tile.data.header.offMeshConCount <= 0)
+                    continue;
+
+                for (var li = 0; li < tile.data.header.offMeshConCount; ++li)
+                {
+                    ref readonly var con = ref tile.data.offMeshCons[li];
+                    var dx   = con.pos[1].X - con.pos[0].X;
+                    var dz   = con.pos[1].Z - con.pos[0].Z;
+                    var dist = MathF.Sqrt((dx * dx) + (dz * dz));
+
+                    Assert.True(dist <= 2.60f, $"Expected compact upward jump link (<= 2.60m XZ), got {dist:F2}m");
+                }
+            }
+        }
+        finally
+        {
+            ledgeData.Release();
+        }
+    }
+
+    [Fact]
     public void WaypointProgressionMathJumpOvershootAvoidsBacktracking()
     {
         var start   = new Vector3(0f, 0f, 0f);

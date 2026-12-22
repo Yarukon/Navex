@@ -101,6 +101,8 @@ public sealed class GroundPlanner : IGroundPlanner
 
         var startSys = startPos.ToSystem();
         var endSys   = endPos.ToSystem();
+        mesh.GetTileAndPolyByRefUnsafe(endRef, out _, out var endPoly);
+        var endArea  = (NavmeshArea)endPoly.GetArea();
 
         if (request.DestinationTolerance                    > 0f &&
             Vector3.Distance(startSys, request.Destination) <= request.DestinationTolerance)
@@ -169,6 +171,7 @@ public sealed class GroundPlanner : IGroundPlanner
                 mesh,
                 query,
                 current,
+                endRef,
                 endSys,
                 heuristicWeight,
                 request.Avoidance,
@@ -182,8 +185,11 @@ public sealed class GroundPlanner : IGroundPlanner
                 (
                     current,
                     overlayEdges,
+                    endRef,
+                    endArea,
                     endSys,
                     heuristicWeight,
+                    request.Avoidance,
                     nodes,
                     openSet
                 );
@@ -231,6 +237,7 @@ public sealed class GroundPlanner : IGroundPlanner
         DtNavMesh                    mesh,
         DtNavMeshQuery               query,
         SearchNode                   current,
+        long                         endRef,
         Vector3                      endPos,
         float                        heuristicWeight,
         AvoidanceConstraint?         avoidance,
@@ -260,16 +267,25 @@ public sealed class GroundPlanner : IGroundPlanner
 
             var currentArea = (NavmeshArea)poly.GetArea();
             var nextArea    = (NavmeshArea)nextPoly.GetArea();
-            var areaWeight  = GetAreaCostWeight(nextArea);
+            var areaWeight  = GetAreaCostWeight(currentArea);
             var stepCost    = (Vector3.Distance(current.Position, nextPos) * areaWeight) + GetAreaTransitionPenalty(currentArea, nextArea);
-            var avoidCost  = ComputeAvoidancePenalty(current.Position, nextPos, avoidance);
-            var tentativeG = current.G + stepCost + avoidCost;
+            var avoidCost   = ComputeAvoidancePenalty(current.Position, nextPos, avoidance);
+            var tentativeG  = current.G + stepCost + avoidCost;
+            var isGoal      = neighborRef == endRef;
+
+            if (isGoal)
+            {
+                tentativeG += (Vector3.Distance(nextPos, endPos) * GetAreaCostWeight(nextArea)) +
+                              ComputeAvoidancePenalty(nextPos, endPos, avoidance);
+            }
 
             if (existing   != null &&
                 tentativeG >= existing.G - REOPEN_EPSILON)
                 continue;
 
-            var f = tentativeG + (heuristicWeight * Vector3.Distance(nextPos, endPos));
+            var f = isGoal ?
+                        tentativeG :
+                        tentativeG + (heuristicWeight * Vector3.Distance(nextPos, endPos));
 
             if (existing == null)
             {
@@ -294,8 +310,11 @@ public sealed class GroundPlanner : IGroundPlanner
     (
         SearchNode                   current,
         List<OverlayEdge>            edges,
+        long                         endRef,
+        NavmeshArea                  endArea,
         Vector3                      endPos,
         float                        heuristicWeight,
+        AvoidanceConstraint?         avoidance,
         Dictionary<long, SearchNode> nodes,
         PriorityQueue<long, float>   openSet
     )
@@ -306,12 +325,21 @@ public sealed class GroundPlanner : IGroundPlanner
 
             var approachCost = Vector3.Distance(current.Position, edge.EntryPoint);
             var tentativeG   = current.G + approachCost + edge.Cost;
+            var isGoal       = edge.TargetPolyRef == endRef;
+
+            if (isGoal)
+            {
+                tentativeG += (Vector3.Distance(edge.ExitPoint, endPos) * GetAreaCostWeight(endArea)) +
+                              ComputeAvoidancePenalty(edge.ExitPoint, endPos, avoidance);
+            }
 
             if (existing   != null &&
                 tentativeG >= existing.G - REOPEN_EPSILON)
                 continue;
 
-            var f = tentativeG + (heuristicWeight * Vector3.Distance(edge.ExitPoint, endPos));
+            var f = isGoal ?
+                        tentativeG :
+                        tentativeG + (heuristicWeight * Vector3.Distance(edge.ExitPoint, endPos));
 
             if (existing == null)
             {
@@ -513,8 +541,8 @@ public sealed class GroundPlanner : IGroundPlanner
         {
             NavmeshArea.Ground              => 1.0f,
             NavmeshArea.Water               => 2.0f,
-            NavmeshArea.GeneratedDropDown   => 1.15f,
-            NavmeshArea.GeneratedUpwardJump => 1.20f,
+            NavmeshArea.GeneratedDropDown   => 1.05f,
+            NavmeshArea.GeneratedUpwardJump => 1.10f,
             NavmeshArea.Shortcut            => 1.15f,
             _                               => 1.0f
         };
@@ -527,8 +555,8 @@ public sealed class GroundPlanner : IGroundPlanner
         toArea switch
         {
             NavmeshArea.Water when fromArea != NavmeshArea.Water => 4.0f,
-            NavmeshArea.GeneratedDropDown                        => 1.5f,
-            NavmeshArea.GeneratedUpwardJump                      => 2.0f,
+            NavmeshArea.GeneratedDropDown                        => 0.5f,
+            NavmeshArea.GeneratedUpwardJump                      => 0.8f,
             _                                                    => 0f
         };
 

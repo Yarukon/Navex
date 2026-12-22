@@ -621,7 +621,6 @@ internal sealed partial class DebugWindow : Window, IDisposable
 
                 DrawKVRow("当前区域", $"{zoneName} (TerritoryID = {territoryID})", NavexTheme.TextPrimary);
                 DrawKVRow("场景键 (Scene Key)", sceneKey, NavexTheme.AccentHover);
-                DrawKVRow("参考坐标", $"{worldState.ReferencePosition:F2}", NavexTheme.TextPrimary);
             }
         }
 

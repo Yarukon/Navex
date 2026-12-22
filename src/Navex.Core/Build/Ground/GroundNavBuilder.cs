@@ -709,7 +709,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
         if (options.GenerateDropDownLinks)
         {
             var linkStart     = Stopwatch.GetTimestamp();
-            var dropDownLinks = DropDownLinkGenerator.Generate(shf, chf);
+            var dropDownLinks = DropDownLinkGenerator.Generate(shf, chf, pmesh);
 
             foreach (var link in dropDownLinks)
             {
@@ -747,7 +747,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
         if (options.GenerateUpwardJumpLinks)
         {
             var linkStart   = Stopwatch.GetTimestamp();
-            var upwardLinks = UpwardJumpLinkGenerator.Generate(shf, chf);
+            var upwardLinks = UpwardJumpLinkGenerator.Generate(shf, chf, pmesh);
 
             foreach (var link in upwardLinks)
             {
