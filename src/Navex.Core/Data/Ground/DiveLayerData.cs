@@ -8,6 +8,8 @@ public sealed class DiveLayerData
 
     private const float UNDERWATER_MARGIN = 0.5f;
 
+    public const float SURFACE_FLIGHT_CLEARANCE = 0.25f;
+
     public static DiveLayerData Empty { get; } = new(0f, 0f, DEFAULT_CELL_SIZE, 0, 0, [], []);
 
     public float OriginX { get; }
@@ -60,6 +62,45 @@ public sealed class DiveLayerData
 
         return position.Y <= exitY + UNDERWATER_MARGIN;
     }
+
+    public bool TryGetDiveSurfaceY
+    (
+        float     x,
+        float     z,
+        out float surfaceY
+    )
+    {
+        if (!TrySampleCell(x, z, out var entryY, out var exitY))
+        {
+            surfaceY = float.NaN;
+            return false;
+        }
+
+        if (!float.IsNaN(entryY) &&
+            !float.IsNaN(exitY)  &&
+            entryY > exitY)
+        {
+            surfaceY = entryY + SURFACE_FLIGHT_CLEARANCE;
+            return true;
+        }
+
+        if (!float.IsNaN(exitY))
+        {
+            surfaceY = exitY + UNDERWATER_MARGIN;
+            return true;
+        }
+
+        surfaceY = float.NaN;
+        return false;
+    }
+
+    public bool IsAtOrBelowDiveSurface
+    (
+        Vector3 position,
+        float   extraClearance = 0f
+    ) =>
+        TryGetDiveSurfaceY(position.X, position.Z, out var surfaceY) &&
+        position.Y <= surfaceY + extraClearance;
 
     public bool TryGetTransitionAt
     (

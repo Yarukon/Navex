@@ -22,8 +22,9 @@ internal static class GroundPathPostprocessor
     private const float CLEARANCE_SAMPLE_SPACING       = 2f;
     private const float SURFACE_HEIGHT_TOLERANCE       = 0.5f;
 
-    private const float CORRIDOR_SHORTCUT_MAX_LENGTH    = 192f;
-    private const float CORRIDOR_SHORTCUT_MIN_GAIN      = 0.01f;
+    private const float CORRIDOR_SHORTCUT_MAX_LENGTH       = 192f;
+    private const float WATER_CORRIDOR_SHORTCUT_MAX_LENGTH = 512f;
+    private const float CORRIDOR_SHORTCUT_MIN_GAIN         = 0.01f;
     private const float SHORTCUT_HEIGHT_ENVELOPE_MARGIN = 1.5f;
 
     private const int   SIMPLIFY_MAX_LOOKAHEAD          = 4;
@@ -95,6 +96,13 @@ internal static class GroundPathPostprocessor
     private static readonly DtQueryDefaultFilter GroundOnlyFilter = new
     (
         (int)NavmeshPolyFlags.Ground,
+        (int)NavmeshPolyFlags.Unreachable,
+        []
+    );
+
+    private static readonly DtQueryDefaultFilter WaterOnlyFilter = new
+    (
+        (int)NavmeshPolyFlags.Water,
         (int)NavmeshPolyFlags.Unreachable,
         []
     );
@@ -244,13 +252,31 @@ internal static class GroundPathPostprocessor
         if (status.Failed() || count < 3)
             return corridor;
 
-        var polyIndices = new int[count];
-        var special     = new int[corridor.Length + 1];
+        var polyIndices   = new int[count];
+        var segmentGroups = new int[corridor.Length];
+        var segmentAreas  = new NavmeshArea[corridor.Length];
+        var groupId       = 0;
 
         for (var i = 0; i < corridor.Length; ++i)
         {
             mesh.GetTileAndPolyByRefUnsafe(corridor[i], out _, out var poly);
-            special[i + 1] = special[i] + (IsOrdinaryGround(poly) ? 0 : 1);
+            var area       = (NavmeshArea)poly.GetArea();
+            var isOrdinary = poly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_GROUND &&
+                             area is NavmeshArea.Ground or NavmeshArea.Water;
+
+            if (!isOrdinary)
+            {
+                groupId++;
+                segmentGroups[i] = -1;
+                segmentAreas[i]  = area;
+                continue;
+            }
+
+            if (i > 0 && (segmentGroups[i - 1] < 0 || segmentAreas[i - 1] != area))
+                groupId++;
+
+            segmentGroups[i] = groupId;
+            segmentAreas[i]  = area;
         }
 
         for (var i = 1; i < count - 1; ++i)
@@ -280,42 +306,52 @@ internal static class GroundPathPostprocessor
 
             var begin = polyIndices[anchor];
             var next  = anchor + 1;
+            var area  = segmentAreas[begin];
+            var group = segmentGroups[begin];
 
-            for (var i = Math.Min(anchor + 16, count - 1); i > next; --i)
+            if (group >= 0)
             {
-                var end    = polyIndices[i];
-                var length = arcLength[i] - arcLength[anchor];
+                var maxShortcutLength = area == NavmeshArea.Water ?
+                                            WATER_CORRIDOR_SHORTCUT_MAX_LENGTH :
+                                            CORRIDOR_SHORTCUT_MAX_LENGTH;
+                var filter = GetSurfaceFilter(area);
 
-                if (length > CORRIDOR_SHORTCUT_MAX_LENGTH || special[end + 1] != special[begin] || end <= begin)
-                    continue;
-
-                var straightDist = RcVec3f.Distance(funnel[anchor].pos, funnel[i].pos);
-
-                if (length - straightDist < CORRIDOR_SHORTCUT_MIN_GAIN)
-                    continue;
-
-                var minOrigY = float.MaxValue;
-                var maxOrigY = float.MinValue;
-
-                for (var k = anchor; k <= i; ++k)
+                for (var i = Math.Min(anchor + 16, count - 1); i > next; --i)
                 {
-                    var y = funnel[k].pos.Y;
-                    minOrigY = MathF.Min(minOrigY, y);
-                    maxOrigY = MathF.Max(maxOrigY, y);
+                    var end    = polyIndices[i];
+                    var length = arcLength[i] - arcLength[anchor];
+
+                    if (length > maxShortcutLength || segmentGroups[end] != group || end <= begin)
+                        continue;
+
+                    var straightDist = RcVec3f.Distance(funnel[anchor].pos, funnel[i].pos);
+
+                    if (length - straightDist < CORRIDOR_SHORTCUT_MIN_GAIN)
+                        continue;
+
+                    var minOrigY = float.MaxValue;
+                    var maxOrigY = float.MinValue;
+
+                    for (var k = anchor; k <= i; ++k)
+                    {
+                        var y = funnel[k].pos.Y;
+                        minOrigY = MathF.Min(minOrigY, y);
+                        maxOrigY = MathF.Max(maxOrigY, y);
+                    }
+
+                    var slice        = corridor.AsSpan(begin, end - begin + 1);
+                    var visitedCount = FindGroundShortcut(mesh, query, funnel[anchor].pos, funnel[i].pos, minOrigY, maxOrigY, area, filter, slice, visited);
+
+                    if (visitedCount == 0)
+                        continue;
+
+                    for (var j = 1; j < visitedCount; ++j)
+                        optimized.Add(visited[j]);
+
+                    replaced = true;
+                    next     = i;
+                    break;
                 }
-
-                var slice        = corridor.AsSpan(begin, end - begin + 1);
-                var visitedCount = FindGroundShortcut(mesh, query, funnel[anchor].pos, funnel[i].pos, minOrigY, maxOrigY, slice, visited);
-
-                if (visitedCount == 0)
-                    continue;
-
-                for (var j = 1; j < visitedCount; ++j)
-                    optimized.Add(visited[j]);
-
-                replaced = true;
-                next     = i;
-                break;
             }
 
             if (next == anchor + 1)
@@ -332,17 +368,19 @@ internal static class GroundPathPostprocessor
 
     private static int FindGroundShortcut
     (
-        DtNavMesh          mesh,
-        DtNavMeshQuery     query,
-        RcVec3f            from,
-        RcVec3f            to,
-        float              minOrigY,
-        float              maxOrigY,
-        ReadOnlySpan<long> original,
-        Span<long>         visited
+        DtNavMesh            mesh,
+        DtNavMeshQuery       query,
+        RcVec3f              from,
+        RcVec3f              to,
+        float                minOrigY,
+        float                maxOrigY,
+        NavmeshArea          area,
+        DtQueryDefaultFilter filter,
+        ReadOnlySpan<long>   original,
+        Span<long>           visited
     )
     {
-        var status = query.Raycast(original[0], from, to, GroundOnlyFilter, out var t, out _, visited, out var count, visited.Length);
+        var status = query.Raycast(original[0], from, to, filter, out var t, out _, visited, out var count, visited.Length);
 
         if (status.Failed() || status.Has(DtStatus.DT_BUFFER_TOO_SMALL) || t < 1f || count == 0)
             return 0;
@@ -375,7 +413,7 @@ internal static class GroundPathPostprocessor
         {
             mesh.GetTileAndPolyByRefUnsafe(polyRef, out _, out var poly);
 
-            if (!IsOrdinaryGround(poly))
+            if (!IsSurfaceArea(poly, area))
                 return 0;
         }
 
@@ -1786,7 +1824,7 @@ internal static class GroundPathPostprocessor
         {
             cancel.ThrowIfCancellationRequested();
 
-            if (!IsOrdinaryGroundCorner(corners[i]))
+            if (!IsOrdinarySurfaceCorner(corners[i]))
             {
                 result.Add(corners[i]);
                 i++;
@@ -1794,12 +1832,14 @@ internal static class GroundPathPostprocessor
             }
 
             var runStart = i;
+            var runArea  = corners[i].Area;
 
-            while (i < corners.Count && IsOrdinaryGroundCorner(corners[i]))
+            while (i < corners.Count && IsOrdinarySurfaceCorner(corners[i]) && corners[i].Area == runArea)
                 i++;
 
             var runEnd = i - 1;
             var runLen = runEnd - runStart + 1;
+            var filter = GetSurfaceFilter(runArea);
 
             if (runLen < 3)
             {
@@ -1815,12 +1855,12 @@ internal static class GroundPathPostprocessor
             var legMinAvoidDist = hasAvoid ? new float[runLen - 1] : [];
 
             for (var k = 0; k < runLen; ++k)
-                hasSurf[k] = TryLocateSurface(query, corners[runStart + k], out surfs[k]);
+                hasSurf[k] = TryLocateSurface(query, corners[runStart + k], filter, out surfs[k]);
 
             for (var k = 0; k < runLen - 1; ++k)
             {
                 legMinClearance[k] = hasSurf[k] && hasSurf[k + 1] ?
-                                         SampleSegmentMinClearance(mesh, query, surfs[k], surfs[k + 1], SIMPLIFY_CLEARANCE_PROBE_RADIUS, cancel) :
+                                         SampleSegmentMinClearance(mesh, query, surfs[k], surfs[k + 1], runArea, filter, SIMPLIFY_CLEARANCE_PROBE_RADIUS, cancel) :
                                          0f;
 
                 if (hasAvoid)
@@ -1840,7 +1880,7 @@ internal static class GroundPathPostprocessor
                     if (!hasSurf[anchor] || !hasSurf[target])
                         continue;
 
-                    if (!CanWalkBetween(mesh, query, surfs[anchor], surfs[target]))
+                    if (!CanWalkBetween(mesh, query, surfs[anchor], surfs[target], runArea, filter))
                         continue;
 
                     var minOrigY = float.MaxValue;
@@ -1853,7 +1893,7 @@ internal static class GroundPathPostprocessor
                         maxOrigY = MathF.Max(maxOrigY, y);
                     }
 
-                    if (!HasSmoothHeightProfile(mesh, query, surfs[anchor], surfs[target], minOrigY, maxOrigY, cancel))
+                    if (!HasSmoothHeightProfile(mesh, query, surfs[anchor], surfs[target], runArea, filter, minOrigY, maxOrigY, cancel))
                         continue;
 
                     if (hasAvoid)
@@ -1879,6 +1919,8 @@ internal static class GroundPathPostprocessor
                         query,
                         surfs[anchor],
                         surfs[target],
+                        runArea,
+                        filter,
                         corners,
                         runStart + anchor + 1,
                         runStart + target - 1,
@@ -1904,13 +1946,15 @@ internal static class GroundPathPostprocessor
 
     private static bool HasSmoothHeightProfile
     (
-        DtNavMesh         mesh,
-        DtNavMeshQuery    query,
-        SurfacePoint      start,
-        SurfacePoint      end,
-        float             minOrigY,
-        float             maxOrigY,
-        CancellationToken cancel
+        DtNavMesh            mesh,
+        DtNavMeshQuery       query,
+        SurfacePoint         start,
+        SurfacePoint         end,
+        NavmeshArea          area,
+        DtQueryDefaultFilter filter,
+        float                minOrigY,
+        float                maxOrigY,
+        CancellationToken    cancel
     )
     {
         var delta  = end.Position - start.Position;
@@ -1929,7 +1973,7 @@ internal static class GroundPathPostprocessor
             var t        = (float)i / intervals;
             var expected = RcVec3f.Lerp(start.Position, end.Position, t);
 
-            if (!TraceGround(mesh, query, start, expected, out var sample))
+            if (!TraceGround(mesh, query, start, expected, area, filter, out var sample))
                 return false;
 
             if (sample.Position.Y > maxOrigY + SHORTCUT_HEIGHT_ENVELOPE_MARGIN ||
@@ -1942,18 +1986,20 @@ internal static class GroundPathPostprocessor
 
     private static float SampleShortcutMinClearance
     (
-        DtNavMesh          mesh,
-        DtNavMeshQuery     query,
-        SurfacePoint       start,
-        SurfacePoint       end,
-        List<GroundCorner> corners,
-        int                skippedStartIdx,
-        int                skippedEndIdx,
-        float              probeRadius,
-        CancellationToken  cancel
+        DtNavMesh            mesh,
+        DtNavMeshQuery       query,
+        SurfacePoint         start,
+        SurfacePoint         end,
+        NavmeshArea          area,
+        DtQueryDefaultFilter filter,
+        List<GroundCorner>   corners,
+        int                  skippedStartIdx,
+        int                  skippedEndIdx,
+        float                probeRadius,
+        CancellationToken    cancel
     )
     {
-        var minClearance = SampleSegmentMinClearance(mesh, query, start, end, probeRadius, cancel);
+        var minClearance = SampleSegmentMinClearance(mesh, query, start, end, area, filter, probeRadius, cancel);
 
         if (minClearance <= 0f)
             return 0f;
@@ -1973,10 +2019,10 @@ internal static class GroundPathPostprocessor
             var t         = Math.Clamp((((pos.X - start.Position.X) * abX) + ((pos.Z - start.Position.Z) * abZ)) / abLenSq, 0.05f, 0.95f);
             var projected = RcVec3f.Lerp(start.Position, end.Position, t);
 
-            if (!TraceGround(mesh, query, start, projected, out var sample))
+            if (!TraceGround(mesh, query, start, projected, area, filter, out var sample))
                 return 0f;
 
-            if (query.FindDistanceToWall(sample.Poly, sample.Position, probeRadius, GroundOnlyFilter, out var clearance, out _, out _).Failed())
+            if (query.FindDistanceToWall(sample.Poly, sample.Position, probeRadius, filter, out var clearance, out _, out _).Failed())
                 return 0f;
 
             minClearance = MathF.Min(minClearance, clearance);
@@ -1987,12 +2033,14 @@ internal static class GroundPathPostprocessor
 
     private static float SampleSegmentMinClearance
     (
-        DtNavMesh         mesh,
-        DtNavMeshQuery    query,
-        SurfacePoint      start,
-        SurfacePoint      end,
-        float             probeRadius,
-        CancellationToken cancel
+        DtNavMesh            mesh,
+        DtNavMeshQuery       query,
+        SurfacePoint         start,
+        SurfacePoint         end,
+        NavmeshArea          area,
+        DtQueryDefaultFilter filter,
+        float                probeRadius,
+        CancellationToken    cancel
     )
     {
         var delta  = end.Position - start.Position;
@@ -2000,7 +2048,7 @@ internal static class GroundPathPostprocessor
 
         if (length < 0.05f)
         {
-            return query.FindDistanceToWall(start.Poly, start.Position, probeRadius, GroundOnlyFilter, out var singleClearance, out _, out _).Succeeded() ?
+            return query.FindDistanceToWall(start.Poly, start.Position, probeRadius, filter, out var singleClearance, out _, out _).Succeeded() ?
                        singleClearance :
                        0f;
         }
@@ -2013,10 +2061,10 @@ internal static class GroundPathPostprocessor
             if ((i & 7) == 0)
                 cancel.ThrowIfCancellationRequested();
 
-            if (!TraceGround(mesh, query, start, RcVec3f.Lerp(start.Position, end.Position, (float)i / intervals), out var sample))
+            if (!TraceGround(mesh, query, start, RcVec3f.Lerp(start.Position, end.Position, (float)i / intervals), area, filter, out var sample))
                 return 0f;
 
-            if (query.FindDistanceToWall(sample.Poly, sample.Position, probeRadius, GroundOnlyFilter, out var clearance, out _, out _).Failed())
+            if (query.FindDistanceToWall(sample.Poly, sample.Position, probeRadius, filter, out var clearance, out _, out _).Failed())
                 return 0f;
 
             minClearance = MathF.Min(minClearance, clearance);
@@ -2044,12 +2092,21 @@ internal static class GroundPathPostprocessor
 
     #region 辅助函数
 
-    private static bool IsOrdinaryGround
+    private static DtQueryDefaultFilter GetSurfaceFilter
     (
-        DtPoly poly
+        NavmeshArea area
+    ) =>
+        area == NavmeshArea.Water ?
+            WaterOnlyFilter :
+            GroundOnlyFilter;
+
+    private static bool IsSurfaceArea
+    (
+        DtPoly      poly,
+        NavmeshArea area
     ) =>
         poly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_GROUND &&
-        poly.GetArea()     == (int)NavmeshArea.Ground;
+        poly.GetArea()     == (int)area;
 
     private static bool IsOrdinaryGroundCorner
     (
@@ -2058,11 +2115,27 @@ internal static class GroundPathPostprocessor
         corner.Area == NavmeshArea.Ground &&
         (corner.Flags & DtStraightPathFlags.DT_STRAIGHTPATH_OFFMESH_CONNECTION) == 0;
 
+    private static bool IsOrdinarySurfaceCorner
+    (
+        GroundCorner corner
+    ) =>
+        corner.Area is NavmeshArea.Ground or NavmeshArea.Water &&
+        (corner.Flags & DtStraightPathFlags.DT_STRAIGHTPATH_OFFMESH_CONNECTION) == 0;
+
     private static bool TryLocateSurface
     (
         DtNavMeshQuery   query,
         GroundCorner     corner,
         out SurfacePoint point
+    ) =>
+        TryLocateSurface(query, corner, GroundOnlyFilter, out point);
+
+    private static bool TryLocateSurface
+    (
+        DtNavMeshQuery       query,
+        GroundCorner         corner,
+        DtQueryDefaultFilter filter,
+        out SurfacePoint     point
     )
     {
         var pos = corner.Position.ToRecast();
@@ -2075,7 +2148,7 @@ internal static class GroundPathPostprocessor
             return true;
         }
 
-        var status = query.FindNearestPoly(pos, new(0.1f, SURFACE_HEIGHT_TOLERANCE, 0.1f), GroundOnlyFilter, out var poly, out var nearest, out _);
+        var status = query.FindNearestPoly(pos, new(0.1f, SURFACE_HEIGHT_TOLERANCE, 0.1f), filter, out var poly, out var nearest, out _);
         point = new(poly, nearest);
         return status.Succeeded() && poly != 0 && CoincidesWithSurface(pos, nearest);
     }
@@ -2096,11 +2169,23 @@ internal static class GroundPathPostprocessor
         SurfacePoint     start,
         RcVec3f          destination,
         out SurfacePoint end
+    ) =>
+        TraceGround(mesh, query, start, destination, NavmeshArea.Ground, GroundOnlyFilter, out end);
+
+    private static bool TraceGround
+    (
+        DtNavMesh            mesh,
+        DtNavMeshQuery       query,
+        SurfacePoint         start,
+        RcVec3f              destination,
+        NavmeshArea          area,
+        DtQueryDefaultFilter filter,
+        out SurfacePoint     end
     )
     {
         end = default;
         Span<long> visited = stackalloc long[256];
-        var status = query.Raycast(start.Poly, start.Position, destination, GroundOnlyFilter, out var t, out _, visited, out var count, visited.Length);
+        var status = query.Raycast(start.Poly, start.Position, destination, filter, out var t, out _, visited, out var count, visited.Length);
 
         if (status.Failed() || status.Has(DtStatus.DT_BUFFER_TOO_SMALL) || t < 1f || count == 0)
             return false;
@@ -2109,7 +2194,7 @@ internal static class GroundPathPostprocessor
         {
             mesh.GetTileAndPolyByRefUnsafe(visited[i], out _, out var visitedPoly);
 
-            if (!IsOrdinaryGround(visitedPoly))
+            if (!IsSurfaceArea(visitedPoly, area))
                 return false;
         }
 
@@ -2141,8 +2226,19 @@ internal static class GroundPathPostprocessor
         SurfacePoint   a,
         SurfacePoint   b
     ) =>
-        CanWalkTo(mesh, query, a, b) ||
-        CanWalkTo(mesh, query, b, a);
+        CanWalkBetween(mesh, query, a, b, NavmeshArea.Ground, GroundOnlyFilter);
+
+    private static bool CanWalkBetween
+    (
+        DtNavMesh            mesh,
+        DtNavMeshQuery       query,
+        SurfacePoint         a,
+        SurfacePoint         b,
+        NavmeshArea          area,
+        DtQueryDefaultFilter filter
+    ) =>
+        CanWalkTo(mesh, query, a, b, area, filter) ||
+        CanWalkTo(mesh, query, b, a, area, filter);
 
     private static bool CanWalkTo
     (
@@ -2150,9 +2246,20 @@ internal static class GroundPathPostprocessor
         DtNavMeshQuery query,
         SurfacePoint   start,
         SurfacePoint   end
+    ) =>
+        CanWalkTo(mesh, query, start, end, NavmeshArea.Ground, GroundOnlyFilter);
+
+    private static bool CanWalkTo
+    (
+        DtNavMesh            mesh,
+        DtNavMeshQuery       query,
+        SurfacePoint         start,
+        SurfacePoint         end,
+        NavmeshArea          area,
+        DtQueryDefaultFilter filter
     )
     {
-        if (!TraceGround(mesh, query, start, end.Position, out var reached) ||
+        if (!TraceGround(mesh, query, start, end.Position, area, filter, out var reached) ||
             MathF.Abs(reached.Position.Y - end.Position.Y) > SURFACE_HEIGHT_TOLERANCE)
             return false;
 

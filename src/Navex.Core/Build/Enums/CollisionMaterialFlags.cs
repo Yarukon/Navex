@@ -6,6 +6,7 @@ public enum CollisionMaterialFlags : ulong
     None                   = 0,
     WaterSurface           = 0x800,
     CharacterCollision     = 0x2000,
+    FishingSurface         = 0x8000,
     FlightBoundary         = 0x100000,
     Unlandable             = 0x200000,
     SwimSurface            = 0x400000,

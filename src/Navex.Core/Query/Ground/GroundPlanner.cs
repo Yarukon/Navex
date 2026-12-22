@@ -253,9 +253,10 @@ public sealed class GroundPlanner : IGroundPlanner
             if (!TryGetTransitionPosition(query, current.PolyRef, neighborRef, current.Position, endPos, out var nextPos))
                 continue;
 
-            var nextArea   = (NavmeshArea)nextPoly.GetArea();
-            var areaWeight = GetAreaCostWeight(nextArea);
-            var stepCost   = (Vector3.Distance(current.Position, nextPos) * areaWeight) + GetAreaFixedPenalty(nextArea);
+            var currentArea = (NavmeshArea)poly.GetArea();
+            var nextArea    = (NavmeshArea)nextPoly.GetArea();
+            var areaWeight  = GetAreaCostWeight(nextArea);
+            var stepCost    = (Vector3.Distance(current.Position, nextPos) * areaWeight) + GetAreaTransitionPenalty(currentArea, nextArea);
             var avoidCost  = ComputeAvoidancePenalty(current.Position, nextPos, avoidance);
             var tentativeG = current.G + stepCost + avoidCost;
 
@@ -506,23 +507,24 @@ public sealed class GroundPlanner : IGroundPlanner
         area switch
         {
             NavmeshArea.Ground              => 1.0f,
-            NavmeshArea.Water               => 3.5f,
+            NavmeshArea.Water               => 2.0f,
             NavmeshArea.GeneratedDropDown   => 1.15f,
             NavmeshArea.GeneratedUpwardJump => 1.20f,
             NavmeshArea.Shortcut            => 1.15f,
             _                               => 1.0f
         };
 
-    private static float GetAreaFixedPenalty
+    private static float GetAreaTransitionPenalty
     (
-        NavmeshArea area
+        NavmeshArea fromArea,
+        NavmeshArea toArea
     ) =>
-        area switch
+        toArea switch
         {
-            NavmeshArea.Water               => 4.0f,
-            NavmeshArea.GeneratedDropDown   => 1.5f,
-            NavmeshArea.GeneratedUpwardJump => 2.0f,
-            _                               => 0f
+            NavmeshArea.Water when fromArea != NavmeshArea.Water => 4.0f,
+            NavmeshArea.GeneratedDropDown                        => 1.5f,
+            NavmeshArea.GeneratedUpwardJump                      => 2.0f,
+            _                                                    => 0f
         };
 
     private static float ComputeAvoidancePenalty

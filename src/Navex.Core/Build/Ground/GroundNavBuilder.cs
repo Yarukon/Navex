@@ -158,6 +158,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
         int   WalkableHeightVoxels,
         int   WalkableRadiusVoxels,
         int   MaxSmoothSlopeStepVoxels,
+        int   MaxGentleRampStepVoxels,
         float WalkableNormalThresholdSq,
         int   BorderSizeVoxels,
         float BorderSizeWorld,
@@ -352,6 +353,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
         var walkableHeightVoxels = (int)MathF.Ceiling(WorldCharacterPhysics.CHARACTER_HEIGHT        / CELL_HEIGHT);
         var walkableRadiusVoxels     = (int)MathF.Floor(WorldCharacterPhysics.COLLISION_SPHERE_RADIUS / CELL_SIZE);
         var maxSmoothSlopeStepVoxels = (int)MathF.Ceiling(CELL_SIZE * MathF.Tan(WorldCharacterPhysics.MAX_WALKABLE_SLOPE_DEG * (MathF.PI / 180f)) / CELL_HEIGHT);
+        var maxGentleRampStepVoxels  = (int)MathF.Ceiling(CELL_SIZE * MathF.Tan(38f * (MathF.PI / 180f)) / CELL_HEIGHT);
         var normalCos                = MathF.Cos(WorldCharacterPhysics.MAX_WALKABLE_SLOPE_DEG * (MathF.PI / 180f));
         var borderSizeVoxels         = 3 + walkableRadiusVoxels;
         var borderSizeWorld          = borderSizeVoxels * CELL_SIZE;
@@ -366,6 +368,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
             walkableHeightVoxels,
             walkableRadiusVoxels,
             maxSmoothSlopeStepVoxels,
+            maxGentleRampStepVoxels,
             normalCos * normalCos,
             borderSizeVoxels,
             borderSizeWorld,
@@ -439,8 +442,8 @@ public sealed class GroundNavBuilder : IGroundBuilder
                             pretransformed[i] = transform.TransformCoordinate(srcVerts[i]);
                     }
 
-                    var hasWalkableCandidate = HasWalkableCandidate(part, instance, mesh.MeshType);
-                    var job                  = new GroundRasterizer.TileJob(part, instance, mesh.MeshType, worldBounds, pretransformed, hasWalkableCandidate);
+                    var hasWalkableCandidate = HasWalkableCandidate(part, instance, pretransformed, spec.WalkableNormalThresholdSq);
+                    var job                  = new GroundRasterizer.TileJob(part, instance, worldBounds, pretransformed, hasWalkableCandidate);
 
                     for (var z = minZ; z <= maxZ; ++z)
                     {
@@ -497,13 +500,17 @@ public sealed class GroundNavBuilder : IGroundBuilder
     (
         MeshPart     part,
         MeshInstance instance,
-        MeshType     meshType
+        Vector3[]?   pretransformed,
+        float        walkableNormalThresholdSq
     )
     {
-        var blockUnlandable = meshType == MeshType.Terrain;
         var hasMaterialMask = instance.MaterialMask != 0;
         var forceClear      = instance.ForceClearPrimFlags;
         var forceSet        = instance.ForceSetPrimFlags;
+        var hasWorldVerts   = pretransformed != null || instance.WorldTransform.IsIdentity;
+        var worldVerts      = pretransformed != null ?
+                                  pretransformed.AsSpan() :
+                                  part.VertexSpan;
 
         foreach (ref readonly var prim in part.PrimitiveSpan)
         {
@@ -514,14 +521,24 @@ public sealed class GroundNavBuilder : IGroundBuilder
             if ((flags & (PrimitiveFlags.Ignore | PrimitiveFlags.VolumeOnly | PrimitiveFlags.ForceUnwalkable)) != 0)
                 continue;
 
-            if (flags.HasFlag(PrimitiveFlags.ForceWalkable) ||
-                flags.HasFlag(PrimitiveFlags.WaterSurface))
+            if (flags.HasFlag(PrimitiveFlags.ForceWalkable))
                 return true;
 
-            if (blockUnlandable && flags.HasFlag(PrimitiveFlags.Unlandable))
+            if (!hasWorldVerts)
+                return true;
+
+            var v1    = worldVerts[prim.V1];
+            var v2    = worldVerts[prim.V2];
+            var v3    = worldVerts[prim.V3];
+            var cross = Vector3.Cross(v2 - v1, v3 - v1);
+            var lenSq = cross.LengthSquared();
+
+            if (lenSq <= 0f || cross.Y <= 0f)
                 continue;
 
-            return true;
+            if (flags.HasFlag(PrimitiveFlags.WaterSurface) ||
+                cross.Y * cross.Y >= walkableNormalThresholdSq * lenSq)
+                return true;
         }
 
         return false;
@@ -578,8 +595,9 @@ public sealed class GroundNavBuilder : IGroundBuilder
         var t1             = Stopwatch.GetTimestamp();
         var rasterizeTicks = t1 - t0;
 
+        GroundRasterizer.ClearStandaloneSteepWalls(shf);
         RcFilters.FilterLowHangingWalkableObstacles(telemetry, spec.WalkableClimbVoxels, shf);
-        FilterSlopeAwareLedgeSpans(spec.WalkableHeightVoxels, spec.WalkableClimbVoxels, spec.MaxSmoothSlopeStepVoxels, shf);
+        FilterSlopeAwareLedgeSpans(spec.WalkableHeightVoxels, spec.WalkableClimbVoxels, spec.MaxSmoothSlopeStepVoxels, spec.MaxGentleRampStepVoxels, shf);
         RcFilters.FilterWalkableLowHeightSpans(telemetry, spec.WalkableHeightVoxels, shf);
         var t2          = Stopwatch.GetTimestamp();
         var filterTicks = t2 - t1;
@@ -973,6 +991,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
         int           walkableHeight,
         int           walkableClimb,
         int           maxSmoothSlopeStep,
+        int           maxGentleRampStep,
         RcHeightfield heightfield
     )
     {
@@ -993,7 +1012,10 @@ public sealed class GroundNavBuilder : IGroundBuilder
                 if (span.area == RcRecast.RC_NULL_AREA)
                     continue;
 
-                var floor = span.smax;
+                var isWallFlush = span.area == GroundRasterizer.GROUND_WITH_WALL_AREA;
+                var isWallAbove = span.area == GroundRasterizer.WALL_ABOVE_GROUND_AREA;
+                var isWallAny   = isWallFlush || isWallAbove;
+                var floor       = span.smax;
                 var ceiling = span.next != 0 ?
                                   pool.Span(span.next).smin :
                                   RcRecast.RC_SPAN_MAX_HEIGHT;
@@ -1068,10 +1090,21 @@ public sealed class GroundNavBuilder : IGroundBuilder
                         break;
                 }
 
+                var lowerStep     = floor - lowestTraversableNeighborFloor;
+                var upperStep     = highestTraversableNeighborFloor - floor;
+                var isSmoothSlope = !isWallAny &&
+                                    lowerStep <= maxSmoothSlopeStep &&
+                                    upperStep <= maxSmoothSlopeStep;
+                var isStepOntoGentleRamp = !isWallAbove &&
+                                           Math.Min(lowerStep, upperStep) <= maxGentleRampStep;
+
                 if (lowestNeighborFloorDifference < -walkableClimb ||
                     (highestTraversableNeighborFloor - lowestTraversableNeighborFloor > walkableClimb &&
-                     floor - lowestTraversableNeighborFloor > maxSmoothSlopeStep))
+                     !isSmoothSlope &&
+                     !isStepOntoGentleRamp))
                     span.area = RcRecast.RC_NULL_AREA;
+                else if (isWallAny)
+                    span.area = (int)NavmeshArea.Ground;
             }
         }
     }

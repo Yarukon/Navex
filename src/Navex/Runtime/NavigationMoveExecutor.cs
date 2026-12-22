@@ -159,6 +159,9 @@ public sealed class NavigationMoveExecutor
     public List<Vector3> Waypoints =>
         CollectRemainingWaypoints();
 
+    public Vector3? CameraTarget =>
+        ResolveCameraTarget();
+
     public NavigationPath? GetActivePath() =>
         activePath;
 
@@ -200,10 +203,12 @@ public sealed class NavigationMoveExecutor
     }
 
     private bool IsFlying =>
-        gameControl.IsFlying();
+        condition[ConditionFlag.InFlight] ||
+        (gameControl?.IsFlying() ?? false);
 
     private bool IsDiving =>
-        gameControl.IsDiving();
+        condition[ConditionFlag.Diving] ||
+        (gameControl?.IsDiving() ?? false);
 
     public void Dispose()
     {
@@ -449,6 +454,7 @@ public sealed class NavigationMoveExecutor
 
         if (step.Action == NavigationActionKind.Land &&
             !IsFlying                                &&
+            !IsDiving                                &&
             !CanWalkToLandTarget(step, currentPos))
         {
             TriggerRepath(currentPos, "降落阶段提前触地且偏离目标过远", false);
@@ -660,28 +666,9 @@ public sealed class NavigationMoveExecutor
     {
         var previousStepIndex = activeStepIndex;
 
-        while (activePath      != null &&
-               activeStepIndex < activePath.Steps.Count)
+        while (TryAdvanceOneStep(activeStepIndex, currentPos, prevPos, out var nextIndex))
         {
-            var step        = activePath.Steps[activeStepIndex];
-            var isFinalStep = activeStepIndex == activePath.Steps.Count - 1;
-
-            if (IsStepReached(step, activeStepIndex, currentPos, prevPos, isFinalStep))
-            {
-                activeStepIndex++;
-            }
-            else if (step.Action == NavigationActionKind.Jump &&
-                     !IsFlying                                &&
-                     !IsDiving                                &&
-                     !gameControl.IsJumping()                 &&
-                     TrySkipDirectlyOverChainedDrop(activeStepIndex, currentPos, prevPos, out var nextIndex))
-            {
-                activeStepIndex = nextIndex;
-            }
-            else
-            {
-                break;
-            }
+            activeStepIndex = nextIndex;
 
             takeoffGroundY       = null;
             recoveryClimbTargetY = null;
@@ -705,6 +692,83 @@ public sealed class NavigationMoveExecutor
                     NavigationPlanState.Moving
             );
         }
+    }
+
+    private bool TryAdvanceOneStep
+    (
+        int     stepIndex,
+        Vector3 currentPos,
+        Vector3 prevPos,
+        out int nextStepIndex
+    )
+    {
+        nextStepIndex = stepIndex;
+
+        if (activePath == null ||
+            stepIndex  >= activePath.Steps.Count)
+            return false;
+
+        var step        = activePath.Steps[stepIndex];
+        var isFinalStep = stepIndex == activePath.Steps.Count - 1;
+
+        if (step.Action == NavigationActionKind.Jump &&
+            !IsFlying                                &&
+            !IsDiving                                &&
+            !(gameControl?.IsJumping() ?? false)     &&
+            TryResolvePostJumpAdvanceIndex(stepIndex, currentPos, prevPos, out var jumpedIndex))
+        {
+            nextStepIndex = jumpedIndex;
+            return true;
+        }
+
+        if (IsStepReached(step, stepIndex, currentPos, prevPos, isFinalStep))
+        {
+            nextStepIndex = stepIndex + 1;
+            return true;
+        }
+
+        return false;
+    }
+
+    private int PreviewActiveStepIndex
+    (
+        Vector3 currentPos,
+        Vector3 prevPos
+    )
+    {
+        var stepIdx = activeStepIndex;
+
+        while (TryAdvanceOneStep(stepIdx, currentPos, prevPos, out var nextIndex))
+            stepIdx = nextIndex;
+
+        return stepIdx;
+    }
+
+    private Vector3? ResolveCameraTarget()
+    {
+        if (!IsRunning || activePath == null)
+            return null;
+
+        var currentPos = worldState.ReferencePosition;
+        var prevPos    = previousPosition ?? currentPos;
+        var stepIdx    = PreviewActiveStepIndex(currentPos, prevPos);
+
+        if (stepIdx >= activePath.Steps.Count)
+            return null;
+
+        var step = activePath.Steps[stepIdx];
+
+        if (step.Action == NavigationActionKind.Jump &&
+            !IsFlying                                &&
+            !IsDiving                                &&
+            (gameControl?.IsJumping() ?? false))
+        {
+            return WaypointProgressionMath.TryResolveAirborneJumpTarget(activePath.Steps, stepIdx, currentPos, out var airborneTarget) ?
+                       airborneTarget :
+                       null;
+        }
+
+        return step.End;
     }
 
     private bool IsStepReached
@@ -737,7 +801,7 @@ public sealed class NavigationMoveExecutor
         };
     }
 
-    private bool TrySkipDirectlyOverChainedDrop
+    private bool TryResolvePostJumpAdvanceIndex
     (
         int     jumpStepIndex,
         Vector3 currentPos,
@@ -751,40 +815,77 @@ public sealed class NavigationMoveExecutor
             return false;
 
         var steps   = activePath.Steps;
-        var dropIdx = jumpStepIndex + 1;
+        var jumpEnd = steps[jumpStepIndex].End;
+        var dxJump  = currentPos.X - jumpEnd.X;
+        var dzJump  = currentPos.Z - jumpEnd.Z;
 
-        if (dropIdx >= steps.Count)
+        if ((dxJump * dxJump) + (dzJump * dzJump) > 6.0f * 6.0f)
             return false;
 
-        if (steps[dropIdx].Action == NavigationActionKind.Walk)
+        var maxIndex           = Math.Min(steps.Count - 1, jumpStepIndex + 3);
+        var bestNextIndex      = jumpStepIndex;
+        var cumulativeWalkDist = 0f;
+
+        for (var k = jumpStepIndex + 1; k <= maxIndex; ++k)
         {
-            var walkStep = steps[dropIdx];
-            var dx       = walkStep.End.X - walkStep.Start.X;
-            var dz       = walkStep.End.Z - walkStep.Start.Z;
+            var cand = steps[k];
 
-            if ((dx * dx) + (dz * dz) > 4.0f * 4.0f)
-                return false;
+            if (cand.Action is not (NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Land))
+                break;
 
-            dropIdx++;
+            var candIsFinal = k == steps.Count - 1;
+            var candTol     = ResolveStepTolerance(cand, candIsFinal);
+            Vector3? candNextEnd = TryGetStepEnd(k + 1, out var cNext) ?
+                                       cNext :
+                                       null;
 
-            if (dropIdx >= steps.Count)
-                return false;
+            if (cand.Action == NavigationActionKind.Drop)
+            {
+                if (IsGroundStepReached(cand, currentPos, prevPos, candTol, candIsFinal, candNextEnd))
+                    bestNextIndex = Math.Max(bestNextIndex, k + 1);
+            }
+            else if (cand.Action == NavigationActionKind.Walk &&
+                     !candIsFinal                              &&
+                     currentPos.Y >= cand.End.Y - JUMP_LAND_MAX_DY_BELOW &&
+                     IsGroundStepReached(cand, currentPos, prevPos, candTol, false, candNextEnd, 4.5f, 1.6f))
+            {
+                bestNextIndex = Math.Max(bestNextIndex, k + 1);
+            }
+
+            if (cand.Action is NavigationActionKind.Walk or NavigationActionKind.Land &&
+                WaypointProgressionMath.IsProgressingAlongGroundSegment
+                (
+                    currentPos,
+                    cand.Start,
+                    cand.End,
+                    1.6f,
+                    JUMP_LAND_MAX_DY_BELOW,
+                    1.0f
+                ))
+            {
+                bestNextIndex = Math.Max(bestNextIndex, k);
+            }
+
+            if (cand.Action == NavigationActionKind.Walk)
+            {
+                var dx = cand.End.X - cand.Start.X;
+                var dz = cand.End.Z - cand.Start.Z;
+                var segDist = MathF.Sqrt((dx * dx) + (dz * dz));
+
+                if (segDist > 4.5f)
+                    break;
+
+                cumulativeWalkDist += segDist;
+
+                if (cumulativeWalkDist > 4.5f)
+                    break;
+            }
         }
 
-        if (steps[dropIdx].Action != NavigationActionKind.Drop)
+        if (bestNextIndex <= jumpStepIndex)
             return false;
 
-        var      dropStep    = steps[dropIdx];
-        var      dropIsFinal = dropIdx == steps.Count - 1;
-        var      dropTol     = ResolveStepTolerance(dropStep, dropIsFinal);
-        Vector3? dropNextEnd = TryGetStepEnd(dropIdx + 1, out var dNext) ?
-                                   dNext :
-                                   null;
-
-        if (!IsGroundStepReached(dropStep, currentPos, prevPos, dropTol, dropIsFinal, dropNextEnd))
-            return false;
-
-        nextIndex = dropIdx + 1;
+        nextIndex = bestNextIndex;
         return true;
     }
 
@@ -849,11 +950,7 @@ public sealed class NavigationMoveExecutor
         if (distSq <= tolerance * tolerance)
             return true;
 
-        var sweepCaptureRadius = isFinalStep ?
-                                     MathF.Max(tolerance, 0.2f) :
-                                     tolerance;
-
-        if (WaypointProgressionMath.DistanceToLineSegment(step.End, prevPos, currentPos) <= sweepCaptureRadius)
+        if (WaypointProgressionMath.DistanceToLineSegment(step.End, prevPos, currentPos) <= tolerance)
             return true;
 
         if (isFinalStep)
@@ -895,7 +992,8 @@ public sealed class NavigationMoveExecutor
         bool           isFinalStep
     )
     {
-        if (IsFlying)
+        if (IsFlying ||
+            IsDiving)
             return false;
 
         var landTol = MathF.Max(tolerance, 0.35f);
@@ -970,47 +1068,19 @@ public sealed class NavigationMoveExecutor
         out Vector3 target
     )
     {
-        target = default;
-
         if (activePath == null)
+        {
+            target = default;
             return false;
-
-        var steps    = activePath.Steps;
-        var maxIndex = Math.Min(steps.Count - 1, activeStepIndex + 3);
-        var lastIdx  = -1;
-
-        for (var i = activeStepIndex; i <= maxIndex; ++i)
-        {
-            var candidate = steps[i];
-
-            if (i > activeStepIndex &&
-                candidate.Action is not (NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Jump or NavigationActionKind.Land))
-                return false;
-
-            lastIdx = i;
-
-            if (!WaypointProgressionMath.IsPastStepEndXZ(currentPos, candidate.Start, candidate.End))
-            {
-                target = candidate.End;
-                return true;
-            }
-
-            if (i == steps.Count - 1)
-                return false;
         }
 
-        if (lastIdx >= 0 && lastIdx < steps.Count - 1)
-        {
-            var next = steps[lastIdx + 1];
-
-            if (next.Action is NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Jump or NavigationActionKind.Land)
-            {
-                target = next.End;
-                return true;
-            }
-        }
-
-        return false;
+        return WaypointProgressionMath.TryResolveAirborneJumpTarget
+        (
+            activePath.Steps,
+            activeStepIndex,
+            currentPos,
+            out target
+        );
     }
 
     private static bool IsGroundStepReached
@@ -1020,7 +1090,9 @@ public sealed class NavigationMoveExecutor
         Vector3        prevPos,
         float          tolerance,
         bool           isFinalStep,
-        Vector3?       nextStepEnd
+        Vector3?       nextStepEnd,
+        float?         overrideMaxForwardOvershoot = null,
+        float?         overrideMaxLateralError     = null
     )
     {
         if (IsHorizontalReached(currentPos, prevPos, step.End, tolerance, 1.2f))
@@ -1034,8 +1106,8 @@ public sealed class NavigationMoveExecutor
         if (dy > 1.5f)
             return false;
 
-        var maxForwardOvershoot = step.Action == NavigationActionKind.Drop ? 4.0f : 3.0f;
-        var maxLateralError     = step.Action == NavigationActionKind.Drop ? 1.5f : 1.2f;
+        var maxForwardOvershoot = overrideMaxForwardOvershoot ?? (step.Action == NavigationActionKind.Drop ? 4.0f : 3.0f);
+        var maxLateralError     = overrideMaxLateralError     ?? (step.Action == NavigationActionKind.Drop ? 1.5f : 1.2f);
         return WaypointProgressionMath.HasPassedJumpLanding
         (
             currentPos,
@@ -1079,8 +1151,7 @@ public sealed class NavigationMoveExecutor
         {
             Y = 0f
         };
-        var capture = MathF.Max(tolerance, 0.1f);
-        return WaypointProgressionMath.DistanceToLineSegment(flatTarget, flatPrev, flatCurr) <= capture;
+        return WaypointProgressionMath.DistanceToLineSegment(flatTarget, flatPrev, flatCurr) <= tolerance;
     }
 
     private static bool CanWalkToLandTarget
@@ -1106,9 +1177,11 @@ public sealed class NavigationMoveExecutor
 
         return step.Action switch
         {
-            NavigationActionKind.Takeoff or NavigationActionKind.Fly when !IsFlying => DriveTakeoff(step, currentPos),
-            NavigationActionKind.DiveMove when !IsDiving                            => DriveUnexpectedDiveState(currentPos),
-            NavigationActionKind.EnterDive                                          => DriveEnterDive(step, currentPos),
+            NavigationActionKind.Takeoff or NavigationActionKind.Fly when !IsFlying                                           => DriveTakeoff(step, currentPos),
+            NavigationActionKind.DiveMove when !IsDiving                                                                      => DriveUnexpectedDiveState(currentPos),
+            NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Jump or NavigationActionKind.Land when IsDiving
+                                                                                                                              => DriveUnexpectedSurfaceState(currentPos),
+            NavigationActionKind.EnterDive                                                                                    => DriveEnterDive(step, currentPos),
             NavigationActionKind.ExitDive                                           => DriveExitDive(step, currentPos),
             NavigationActionKind.Jump                                               => DriveJumpStep(step, currentPos),
             NavigationActionKind.Teleport or NavigationActionKind.ClientPath        => DriveTransferStep(step, currentPos),
@@ -1123,6 +1196,16 @@ public sealed class NavigationMoveExecutor
     {
         ResetHooks();
         TriggerRepath(currentPos, "水下移动阶段已脱离潜水状态", false);
+        return true;
+    }
+
+    private bool DriveUnexpectedSurfaceState
+    (
+        Vector3 currentPos
+    )
+    {
+        ResetHooks();
+        TriggerRepath(currentPos, "地面或降落阶段处于潜水状态", false);
         return true;
     }
 

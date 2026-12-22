@@ -460,6 +460,8 @@ internal static class UpwardJumpLinkGenerator
         var border = chf.borderSize;
         var maxX   = chf.width  - border;
         var maxZ   = chf.height - border;
+        var px     = -dz;
+        var pz     = dx;
 
         for (var k = 1; k <= totalSteps; ++k)
         {
@@ -483,6 +485,12 @@ internal static class UpwardJumpLinkGenerator
 
             if (!HasOpenVerticalGap(shf, cx, cz, allowedFloorY, headTopY))
                 return false;
+
+            for (var lat = -1; lat <= 1; lat += 2)
+            {
+                if (!HasOpenVerticalGap(shf, cx + (px * lat), cz + (pz * lat), allowedFloorY + 2, headTopY))
+                    return false;
+            }
         }
 
         return true;

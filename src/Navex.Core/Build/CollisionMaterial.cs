@@ -13,7 +13,8 @@ public static class CollisionMaterial
             (
                 material,
                 CollisionMaterialFlags.CharacterCollision |
-                CollisionMaterialFlags.WaterSurface,
+                CollisionMaterialFlags.WaterSurface       |
+                CollisionMaterialFlags.FishingSurface,
                 CollisionMaterialFlags.CharacterCollision
             ))
             return PrimitiveFlags.Ignore;

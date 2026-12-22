@@ -139,6 +139,10 @@ public sealed class NavigationEngineTests
         scene.Meshes.Add("room-2", CreateQuadMesh(MeshType.FileMesh, 2f, 10f, -4f, 4f, 0f, 0x2000UL));
         scene.Meshes.Add("unlandable-terrain", CreateQuadMesh(MeshType.Terrain, 30f, 42f, -4f, 4f, 0f, 0x202000UL));
         scene.Meshes.Add("boundary-wall", CreateQuadMesh(MeshType.Terrain, 50f, 62f, -4f, 4f, 0f, 0x202411UL));
+        scene.Meshes.Add("road-west", CreateQuadMesh(MeshType.Terrain, 70f, 76f, -4f, 4f, 0f, 0x7004UL));
+        scene.Meshes.Add("road-unlandable", CreateQuadMesh(MeshType.Terrain, 76f, 82f, -4f, 4f, 0f, 0x207004UL));
+        scene.Meshes.Add("road-east", CreateQuadMesh(MeshType.Terrain, 82f, 88f, -4f, 4f, 0f, 0x7004UL));
+        scene.Meshes.Add("steep-unlandable-cliff", CreateRampMesh(MeshType.Terrain, 96f, 100f, -4f, 4f, 0f, 10f, 0x207004UL));
 
         var groundData = new GroundNavBuilder().Build("test-unlandable", scene, new());
 
@@ -151,8 +155,10 @@ public sealed class NavigationEngineTests
             Assert.Equal(PathfindStatus.Complete, path.Status);
             Assert.NotEmpty(path.Steps);
 
-            Assert.False(groundQuery.IsPointOnMesh(groundData, new(36f, 0.5f, 0f)));
+            Assert.True(groundQuery.IsPointOnMesh(groundData, new(36f, 0.5f, 0f)));
             Assert.False(groundQuery.IsPointOnMesh(groundData, new(56f, 0.5f, 0f)));
+            Assert.True(groundQuery.IsConnected(groundData, new(73f, 0.2f, 0f), new(85f, 0.2f, 0f)));
+            Assert.False(groundQuery.IsPointOnMesh(groundData, new(98f, 5f, 0f), halfExtentY: 1f));
         }
         finally
         {
@@ -706,6 +712,54 @@ public sealed class NavigationEngineTests
     }
 
     [Fact]
+    public void GroundNavBuilderKeepsStairBaseWithVerticalRiserConnected()
+    {
+        var opts = new Navex.Core.Build.Abstractions.GroundBuildOptions
+        {
+            GenerateDropDownLinks   = false,
+            GenerateUpwardJumpLinks = false
+        };
+
+        // P1 pattern (e3f1_a1_stir8.pcb on flat terrain): +0.36m step + vertical front riser wall into 25.7-degree ramp
+        var scene1 = new BuildScene();
+        scene1.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, 64f, 76f, -604f, -597f, 2.10f, 0x7007UL));
+        scene1.Meshes.Add("riser",  CreateBoxMesh(MeshType.FileMesh, new(71.36f, 0.0f, -602.34f), new(71.41f, 2.46f, -598.96f), 0x2005UL));
+        scene1.Meshes.Add("ramp",   CreateRampMesh(MeshType.FileMesh, 68.18f, 71.41f, -602.34f, -598.96f, 4.01f, 2.46f, 0x7005UL));
+        scene1.Meshes.Add("top",    CreateQuadMesh(MeshType.FileMesh, 66.5f, 68.18f, -602.34f, -598.96f, 4.01f, 0x7005UL));
+
+        var data1 = new GroundNavBuilder().Build("test-stir8-p1", scene1, opts);
+
+        try
+        {
+            var query = new GroundSpatialQuery();
+            Assert.True(query.IsConnected(data1, new(73.0f, 2.1f, -600.65f), new(67.5f, 4.01f, -600.65f)));
+        }
+        finally
+        {
+            data1.Release();
+        }
+
+        // P2 pattern (e3f1_a1_stir8.pcb on gently sloped terrain): +0.41m step + vertical front riser wall into 25.7-degree ramp
+        var scene2 = new BuildScene();
+        scene2.Meshes.Add("ground", CreateRampZMesh(MeshType.Terrain, 44f, 52f, -600f, -590f, 3.46f, 1.52f, 0x7007UL));
+        scene2.Meshes.Add("riser",  CreateBoxMesh(MeshType.FileMesh, new(46.21f, 0.0f, -593.89f), new(49.59f, 2.66f, -593.84f), 0x2005UL));
+        scene2.Meshes.Add("ramp",   CreateRampZMesh(MeshType.FileMesh, 46.21f, 49.59f, -597.07f, -593.84f, 4.21f, 2.66f, 0x7005UL));
+        scene2.Meshes.Add("top",    CreateQuadMesh(MeshType.FileMesh, 46.21f, 49.59f, -598.6f, -597.07f, 4.21f, 0x7005UL));
+
+        var data2 = new GroundNavBuilder().Build("test-stir8-p2", scene2, opts);
+
+        try
+        {
+            var query = new GroundSpatialQuery();
+            Assert.True(query.IsConnected(data2, new(47.9f, 2.0f, -592.0f), new(47.9f, 4.21f, -597.8f)));
+        }
+        finally
+        {
+            data2.Release();
+        }
+    }
+
+    [Fact]
     public void GroundNavBuilderGeneratesSafeDropDownShortcutLink()
     {
         var options = new Navex.Core.Build.Abstractions.GroundBuildOptions
@@ -767,6 +821,317 @@ public sealed class NavigationEngineTests
         {
             railingData.Release();
         }
+    }
+
+    [Fact]
+    public void GroundNavBuilderBlocksDropDownLinksOverThinAndFloatingHandrails()
+    {
+        var options = new Navex.Core.Build.Abstractions.GroundBuildOptions
+        {
+            GenerateDropDownLinks   = true,
+            GenerateUpwardJumpLinks = false
+        };
+
+        // 1. Stepped curb (+0.42m) + thin 0.31m handrail (+0.80m total, matching Kugane e3t1_h0_star1.pcb)
+        var steppedScene = new BuildScene();
+        steppedScene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, -15f, 15f, -15f, 15f, 0f, 0x7004UL));
+        steppedScene.Meshes.Add("deck", CreateQuadMesh(MeshType.FileMesh, -10f, 2f, -6f, 6f, 3f, 0x7004UL));
+        steppedScene.Meshes.Add("curb", CreateBoxMesh(MeshType.FileMesh, new(1.96f, 2.0f, -6f), new(2.66f, 3.42f, 6f), 0x7006UL));
+        steppedScene.Meshes.Add("rail", CreateBoxMesh(MeshType.FileMesh, new(2.15f, 3.42f, -6f), new(2.46f, 3.80f, 6f), 0x2006UL));
+
+        var steppedData = new GroundNavBuilder().Build("test-stepped-handrail", steppedScene, options);
+
+        try
+        {
+            Assert.Equal(0, CountDropDownLinksMovingPositiveX(steppedData));
+            Assert.True(steppedData.GeneratedDropDownLinkCount > 0, "Expected open sides of deck to still generate drop-down links");
+        }
+        finally
+        {
+            steppedData.Release();
+        }
+
+        // 2. Low thin handrail (0.10m wide, 0.45m tall right on cliff edge)
+        var lowThinScene = new BuildScene();
+        lowThinScene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, -15f, 15f, -15f, 15f, 0f, 0x7004UL));
+        lowThinScene.Meshes.Add("deck", CreateQuadMesh(MeshType.FileMesh, -10f, 2f, -6f, 6f, 3f, 0x7004UL));
+        lowThinScene.Meshes.Add("rail", CreateBoxMesh(MeshType.FileMesh, new(2.00f, 3.00f, -6f), new(2.10f, 3.45f, 6f), 0x2006UL));
+
+        var lowThinData = new GroundNavBuilder().Build("test-low-thin-handrail", lowThinScene, options);
+
+        try
+        {
+            Assert.Equal(0, CountDropDownLinksMovingPositiveX(lowThinData));
+            Assert.True(lowThinData.GeneratedDropDownLinkCount > 0, "Expected open sides of deck to still generate drop-down links");
+        }
+        finally
+        {
+            lowThinData.Release();
+        }
+
+        // 3. Floating / offset thin handrail (0.15m wide, 0.30m gap past cliff edge, Y=[+0.30..+0.80])
+        var floatingScene = new BuildScene();
+        floatingScene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, -15f, 15f, -15f, 15f, 0f, 0x7004UL));
+        floatingScene.Meshes.Add("deck", CreateQuadMesh(MeshType.FileMesh, -10f, 2f, -6f, 6f, 3f, 0x7004UL));
+        floatingScene.Meshes.Add("rail", CreateBoxMesh(MeshType.FileMesh, new(2.30f, 3.30f, -6f), new(2.45f, 3.80f, 6f), 0x2006UL));
+
+        var floatingData = new GroundNavBuilder().Build("test-floating-handrail", floatingScene, options);
+
+        try
+        {
+            Assert.Equal(0, CountDropDownLinksMovingPositiveX(floatingData));
+            Assert.True(floatingData.GeneratedDropDownLinkCount > 0, "Expected open sides of deck to still generate drop-down links");
+        }
+        finally
+        {
+            floatingData.Release();
+        }
+
+        // 4. Fence posts with 0.35m clear gaps (unpassable for a 1.0m-wide character)
+        var postsScene = new BuildScene();
+        postsScene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, -15f, 15f, -15f, 15f, 0f, 0x7004UL));
+        postsScene.Meshes.Add("deck", CreateBoxMesh(MeshType.FileMesh, new(-5f, 2.9f, -5f), new(5f, 3.0f, 5f), 0x7004UL));
+
+        var postIndex = 0;
+
+        for (var z = -5.0f; z <= 5.0f; z += 0.65f)
+            postsScene.Meshes.Add($"post-{postIndex++}", CreateBoxMesh(MeshType.FileMesh, new(4.85f, 3.0f, z - 0.15f), new(5.0f, 4.0f, z + 0.15f), 0x2006UL));
+
+        var postsData = new GroundNavBuilder().Build("test-fence-posts", postsScene, options);
+
+        try
+        {
+            Assert.Equal(0, CountDropDownLinksMovingPositiveX(postsData));
+            Assert.True(postsData.GeneratedDropDownLinkCount > 0, "Expected open sides of deck to still generate drop-down links");
+        }
+        finally
+        {
+            postsData.Release();
+        }
+    }
+
+    private static int CountDropDownLinksMovingPositiveX
+    (
+        GroundNavData data
+    )
+    {
+        var count = 0;
+
+        for (var t = 0; t < data.Mesh.GetMaxTiles(); ++t)
+        {
+            var tile = data.Mesh.GetTile(t);
+
+            if (tile?.data?.offMeshCons == null)
+                continue;
+
+            for (var j = 0; j < tile.data.header.offMeshConCount; ++j)
+            {
+                ref readonly var con = ref tile.data.offMeshCons[j];
+
+                if (con.pos[1].X > con.pos[0].X + 0.5f)
+                    count++;
+            }
+        }
+
+        return count;
+    }
+
+    [Fact]
+    public void GroundNavBuilderDoesNotGenerateMeshOntoSteppedStairHandrail()
+    {
+        // 1. Staircase matching Kugane e3t1_h0_star1.pcb: ramp + upper landing + +0.42m curb + +0.38m thin handrail
+        var scene = new BuildScene();
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, -12f, 12f, -14f, 8f, -0.32f, 0x7004UL));
+        scene.Meshes.Add("landing", CreateQuadMesh(MeshType.FileMesh, -2.89f, 2.89f, -7.36f, -5.11f, 2.82f, 0x7004UL));
+        scene.Meshes.Add("ramp", CreateRampZMesh(MeshType.FileMesh, -2.89f, 2.89f, -5.11f, 0.99f, 2.82f, -0.32f, 0x7004UL));
+        scene.Meshes.Add("curb-landing", CreateBoxMesh(MeshType.FileMesh, new(2.85f, -1.63f, -7.36f), new(3.55f, 3.24f, -5.11f), 0x7006UL));
+        scene.Meshes.Add("rail-landing", CreateBoxMesh(MeshType.FileMesh, new(3.04f, 3.24f, -7.36f), new(3.35f, 3.62f, -5.11f), 0x2006UL));
+        scene.Meshes.Add("curb-ramp", CreateSlopedBoxZMesh(MeshType.FileMesh, 2.85f, 3.55f, -5.11f, 0.99f, 3.24f, 0.10f, 0.60f, 0x7006UL));
+        scene.Meshes.Add("rail-ramp", CreateSlopedBoxZMesh(MeshType.FileMesh, 3.04f, 3.35f, -5.11f, 0.99f, 3.62f, 0.48f, 0.38f, 0x2006UL));
+
+        var data = new GroundNavBuilder().Build("test-stepped-stair-handrail", scene, new());
+
+        try
+        {
+            var query = new GroundSpatialQuery();
+
+            // Stair center and landing remain walkable and connected
+            Assert.True(query.IsPointOnMesh(data, new(0f, 2.82f, -6.2f), halfExtentY: 0.5f));
+            Assert.True(query.IsPointOnMesh(data, new(0f, 1.25f, -2.0f), halfExtentY: 0.5f));
+            Assert.True(query.IsConnected(data, new(0f, -0.1f, 3.0f), new(0f, 2.9f, -6.2f)));
+
+            // Stone curb & handrail tops on both landing and ramp must NOT have navmesh
+            Assert.False(query.IsPointOnMesh(data, new(2.90f, 3.24f, -6.2f), halfExtentY: 0.25f));
+            Assert.False(query.IsPointOnMesh(data, new(3.20f, 3.62f, -6.2f), halfExtentY: 0.25f));
+            Assert.False(query.IsPointOnMesh(data, new(2.90f, 1.80f, -2.5f), halfExtentY: 0.25f));
+            Assert.False(query.IsPointOnMesh(data, new(3.20f, 2.15f, -2.5f), halfExtentY: 0.25f));
+        }
+        finally
+        {
+            data.Release();
+        }
+
+        // 2. Thin 53-degree sloped ramp with downward-facing underside must remain fully walkable
+        var topY       = 4f * MathF.Tan(53f * (MathF.PI / 180f));
+        var thinScene  = new BuildScene();
+        thinScene.Meshes.Add("lower", CreateQuadMesh(MeshType.Terrain, -10f, 0f, -4f, 4f, 0f, 0x2000UL));
+        thinScene.Meshes.Add("ramp-top", CreateRampMesh(MeshType.Terrain, 0f, 4f, -4f, 4f, 0f, topY, 0x2000UL));
+        thinScene.Meshes.Add("ramp-under", CreateDownwardRampMesh(MeshType.Terrain, 0f, 4f, -4f, 4f, -0.15f, topY - 0.15f, 0x2000UL));
+        thinScene.Meshes.Add("upper", CreateQuadMesh(MeshType.Terrain, 4f, 14f, -4f, 4f, topY, 0x2000UL));
+
+        var thinData = new GroundNavBuilder().Build("test-thin-steep-ramp", thinScene, new());
+
+        try
+        {
+            var planner = new GroundPlanner();
+            var path    = planner.Plan(thinData, LogicalLinkSet.Empty, new(new(-6f, 0.5f, 0f), new(10f, topY + 0.5f, 0f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.NotEmpty(path.Steps);
+        }
+        finally
+        {
+            thinData.Release();
+        }
+    }
+
+    private static Mesh CreateRampZMesh
+    (
+        MeshType meshType,
+        float    minX,
+        float    maxX,
+        float    z0,
+        float    z1,
+        float    y0,
+        float    y1,
+        ulong    material
+    )
+    {
+        var flags = CollisionMaterial.GetFlags(material);
+        var part = new MeshPart
+        {
+            Vertices =
+            [
+                new(minX, y0, z0),
+                new(maxX, y0, z0),
+                new(maxX, y1, z1),
+                new(minX, y1, z1)
+            ],
+            Primitives =
+            [
+                new(0, 2, 1, flags, material),
+                new(0, 3, 2, flags, material)
+            ],
+            LocalBounds = new(new(minX, MathF.Min(y0, y1), z0), new(maxX, MathF.Max(y0, y1), z1))
+        };
+        var mesh = new Mesh
+        {
+            MeshType    = meshType,
+            LocalBounds = part.LocalBounds
+        };
+        mesh.Parts.Add(part);
+        mesh.Instances.Add(new(11, Matrix4x3.Identity, part.LocalBounds, material, PrimitiveFlags.None, PrimitiveFlags.None));
+        return mesh;
+    }
+
+    private static Mesh CreateSlopedBoxZMesh
+    (
+        MeshType meshType,
+        float    minX,
+        float    maxX,
+        float    z0,
+        float    z1,
+        float    topY0,
+        float    topY1,
+        float    height,
+        ulong    material
+    )
+    {
+        var flags = CollisionMaterial.GetFlags(material);
+        var botY0 = topY0 - height;
+        var botY1 = topY1 - height;
+        var part = new MeshPart
+        {
+            Vertices =
+            [
+                new(minX, botY0, z0), // 0
+                new(maxX, botY0, z0), // 1
+                new(maxX, botY1, z1), // 2
+                new(minX, botY1, z1), // 3
+                new(minX, topY0, z0), // 4
+                new(maxX, topY0, z0), // 5
+                new(maxX, topY1, z1), // 6
+                new(minX, topY1, z1)  // 7
+            ],
+            Primitives =
+            [
+                // top
+                new(4, 6, 5, flags, material),
+                new(4, 7, 6, flags, material),
+                // bottom
+                new(0, 1, 2, flags, material),
+                new(0, 2, 3, flags, material),
+                // left (-X)
+                new(0, 3, 7, flags, material),
+                new(0, 7, 4, flags, material),
+                // right (+X)
+                new(1, 5, 6, flags, material),
+                new(1, 6, 2, flags, material),
+                // back (z0)
+                new(0, 4, 5, flags, material),
+                new(0, 5, 1, flags, material),
+                // front (z1)
+                new(3, 2, 6, flags, material),
+                new(3, 6, 7, flags, material)
+            ],
+            LocalBounds = new(new(minX, MathF.Min(botY0, botY1), z0), new(maxX, MathF.Max(topY0, topY1), z1))
+        };
+        var mesh = new Mesh
+        {
+            MeshType    = meshType,
+            LocalBounds = part.LocalBounds
+        };
+        mesh.Parts.Add(part);
+        mesh.Instances.Add(new(12, Matrix4x3.Identity, part.LocalBounds, material, PrimitiveFlags.None, PrimitiveFlags.None));
+        return mesh;
+    }
+
+    private static Mesh CreateDownwardRampMesh
+    (
+        MeshType meshType,
+        float    minX,
+        float    maxX,
+        float    minZ,
+        float    maxZ,
+        float    startY,
+        float    endY,
+        ulong    material
+    )
+    {
+        var flags = CollisionMaterial.GetFlags(material);
+        var part = new MeshPart
+        {
+            Vertices =
+            [
+                new(minX, startY, minZ),
+                new(maxX, endY,   minZ),
+                new(maxX, endY,   maxZ),
+                new(minX, startY, maxZ)
+            ],
+            Primitives =
+            [
+                new(0, 1, 2, flags, material),
+                new(0, 2, 3, flags, material)
+            ],
+            LocalBounds = new(new(minX, MathF.Min(startY, endY), minZ), new(maxX, MathF.Max(startY, endY), maxZ))
+        };
+        var mesh = new Mesh
+        {
+            MeshType    = meshType,
+            LocalBounds = part.LocalBounds
+        };
+        mesh.Parts.Add(part);
+        mesh.Instances.Add(new(13, Matrix4x3.Identity, part.LocalBounds, material, PrimitiveFlags.None, PrimitiveFlags.None));
+        return mesh;
     }
 
     [Fact]
@@ -931,6 +1296,108 @@ public sealed class NavigationEngineTests
         Assert.True(WaypointProgressionMath.HasPassedJumpLanding(new(5.5f, 1f, 0f), walkA, walkB, dropC, 3.0f, 1.2f));
         Assert.True(WaypointProgressionMath.HasPassedJumpLanding(new(5.3f, 1f, 0.7f), walkA, walkB, dropC, 3.0f, 1.2f));
         Assert.True(WaypointProgressionMath.IsPastStepEndXZ(new(3.8f, 1f, 0f), walkA, walkB));
+
+        // 7. 无下落节点的短程后继段：IsProgressingAlongGroundSegment 判定已沿后续 Walk 段推进
+        Assert.True(WaypointProgressionMath.IsProgressingAlongGroundSegment(new(3.0f, 1f, 1.4f), walkA, walkB));
+        // 下坡 Walk 段中段落地（高度低于起点超过 0.35m，但贴合期望坡面高度）
+        Assert.True(WaypointProgressionMath.IsProgressingAlongGroundSegment(new(4.0f, 1.5f, 0f), new(2f, 2f, 0f), new(6f, 1f, 0f)));
+        // 越过短 Walk 后进入 90° 拐角后的下一个 Walk 段
+        Assert.True(WaypointProgressionMath.IsProgressingAlongGroundSegment(new(4.4f, 1f, 2.0f), new(4f, 1f, 0f), new(4f, 1f, 10f)));
+        // 失败跳跃（低于期望高度超过 0.35m）、位于段起点后方、横向偏离过大均返回 false
+        Assert.False(WaypointProgressionMath.IsProgressingAlongGroundSegment(new(3.0f, 0.2f, 0f), walkA, walkB));
+        Assert.False(WaypointProgressionMath.IsProgressingAlongGroundSegment(new(1.5f, 1f, 0f), walkA, walkB));
+        Assert.False(WaypointProgressionMath.IsProgressingAlongGroundSegment(new(3.0f, 1f, 2.5f), walkA, walkB));
+    }
+
+    [Fact]
+    public void WaypointProgressionMathAirborneJumpTargetHandlesOvershootAndVerticalDrops()
+    {
+        var jump = new NavigationStep(NavigationActionKind.Jump, new(0f, 0f, 0f), new(2f, 1f, 0f), 0.25f);
+        var walk1 = new NavigationStep(NavigationActionKind.Walk, new(2f, 1f, 0f), new(3.5f, 1f, 0f), 0.25f);
+        var walk2 = new NavigationStep(NavigationActionKind.Walk, new(3.5f, 1f, 0f), new(8f, 1f, 2f), 0.25f);
+        var chain = new[] { jump, walk1, walk2 };
+
+        // 1. 尚未越过 Jump.End -> 仍朝向 Jump.End
+        Assert.True(WaypointProgressionMath.TryResolveAirborneJumpTarget(chain, 0, new(1.0f, 1.5f, 0f), out var target));
+        Assert.Equal(jump.End, target);
+
+        // 2. 越过 Jump.End -> 朝向下一段 Walk.End
+        Assert.True(WaypointProgressionMath.TryResolveAirborneJumpTarget(chain, 0, new(2.2f, 1.5f, 0f), out target));
+        Assert.Equal(walk1.End, target);
+
+        // 3. 越过 Jump.End 与短 Walk -> 朝向更前方的 Walk.End
+        Assert.True(WaypointProgressionMath.TryResolveAirborneJumpTarget(chain, 0, new(3.6f, 1.5f, 0f), out target));
+        Assert.Equal(walk2.End, target);
+
+        // 4. Jump 后紧跟几乎垂直的 Drop（XZ <= 0.1m）-> 借助前一段方向跳过退化 Drop，直接朝向后续 Walk.End
+        var verticalDrop = new NavigationStep(NavigationActionKind.Drop, new(2f, 1f, 0f), new(2.05f, 0f, 0f), 0.25f);
+        var afterDrop    = new NavigationStep(NavigationActionKind.Walk, new(2.05f, 0f, 0f), new(7f, 0f, 0f), 0.25f);
+        var dropChain    = new[] { jump, verticalDrop, afterDrop };
+        Assert.True(WaypointProgressionMath.TryResolveAirborneJumpTarget(dropChain, 0, new(2.2f, 0.8f, 0f), out target));
+        Assert.Equal(afterDrop.End, target);
+
+        // 5. 越过最终步骤（单步 Jump 或 Jump + 短最终 Walk）-> 返回 false，避免镜头回头
+        Assert.False(WaypointProgressionMath.TryResolveAirborneJumpTarget([jump], 0, new(2.1f, 1.2f, 0f), out _));
+        Assert.False(WaypointProgressionMath.TryResolveAirborneJumpTarget([jump, walk1], 0, new(3.6f, 1.2f, 0f), out _));
+    }
+
+    [Fact]
+    public void GroundPlannerOpenWaterDiagonalHasNoDetour()
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("sea", CreateQuadMesh(MeshType.FileMesh, -100f, 100f, -100f, 100f, 0f, 0x402000UL));
+        scene.Meshes.Add("off-axis-island", CreateBoxMesh(MeshType.FileMesh, new(-20f, -2f, 35f), new(10f, 4f, 55f), 0x7004UL));
+        scene.Meshes.Add("center-island", CreateBoxMesh(MeshType.FileMesh, new(-5f, -2f, -5f), new(5f, 4f, 5f), 0x7004UL));
+
+        var groundData = new GroundNavBuilder().Build("test-open-water", scene, new());
+
+        try
+        {
+            var planner = new GroundPlanner();
+            var query   = new GroundSpatialQuery();
+
+            // 1. Long multi-tile open-water diagonal swim
+            var from     = new Vector3(-80f, 0f, -40f);
+            var to       = new Vector3(80f,  0f, -15f);
+            var diagPath = planner.Plan(groundData, LogicalLinkSet.Empty, new(from, to));
+
+            Assert.Equal(PathfindStatus.Complete, diagPath.Status);
+            Assert.NotEmpty(diagPath.Steps);
+            Assert.True(diagPath.Steps.Count <= 3, $"Expected sparse straight water path (<=3 steps), got {diagPath.Steps.Count}");
+
+            var totalLength = 0f;
+
+            foreach (var step in diagPath.Steps)
+                totalLength += Vector3.Distance(step.Start, step.End);
+
+            var directLength = Vector3.Distance(from, to);
+            Assert.True(totalLength <= directLength * 1.02f, $"Expected near-direct water length (<={directLength * 1.02f:F2}), got {totalLength:F2}");
+
+            // 2. Swim around central island without clipping through it
+            var islandFrom = new Vector3(-30f, 0f, 0f);
+            var islandTo   = new Vector3(30f,  0f, 0f);
+            var islandPath = planner.Plan(groundData, LogicalLinkSet.Empty, new(islandFrom, islandTo));
+
+            Assert.Equal(PathfindStatus.Complete, islandPath.Status);
+            Assert.True(islandPath.Steps.Count >= 2);
+
+            foreach (var step in islandPath.Steps)
+            {
+                Assert.True(query.IsPointOnMesh(groundData, step.End, halfExtentY: 1f));
+                var segLen = Vector3.Distance(step.Start, step.End);
+                var count  = Math.Max(1, (int)MathF.Ceiling(segLen / 1.0f));
+
+                for (var i = 0; i <= count; ++i)
+                {
+                    var sample = Vector3.Lerp(step.Start, step.End, (float)i / count);
+                    Assert.True(DistanceToBoxXZ(sample, -5f, 5f, -5f, 5f) > 0f, $"Water path clipped into island at {sample}");
+                }
+            }
+        }
+        finally
+        {
+            groundData.Release();
+        }
     }
 
     [Fact]
@@ -972,6 +1439,32 @@ public sealed class NavigationEngineTests
         finally
         {
             groundData.Release();
+        }
+
+        Assert.Equal
+        (
+            PrimitiveFlags.Ignore,
+            CollisionMaterial.GetFlags(0xF000UL)
+        );
+        Assert.Equal
+        (
+            PrimitiveFlags.Ignore,
+            CollisionMaterial.GetFlags((ulong)(CollisionMaterialFlags.CharacterCollision | CollisionMaterialFlags.FishingSurface))
+        );
+
+        var fishingScene = new BuildScene();
+        fishingScene.Meshes.Add("fishing-surface", CreateQuadMesh(MeshType.FileMesh, -10f, 10f, -10f, 10f, 0f, 0xF000UL));
+
+        var fishingData = new GroundNavBuilder().Build("test-fishing-surface", fishingScene, new());
+
+        try
+        {
+            var groundQuery = new GroundSpatialQuery();
+            Assert.False(groundQuery.IsPointOnMesh(fishingData, new(0f, 0f, 0f), halfExtentY: 1f));
+        }
+        finally
+        {
+            fishingData.Release();
         }
     }
 
@@ -1178,6 +1671,118 @@ public sealed class NavigationEngineTests
             Assert.Equal(PathfindStatus.Complete, path.Status);
             Assert.Equal(NavigationActionKind.Land, path.Steps[^1].Action);
             Assert.InRange(path.FinalDestination.Y, 5.5f, 6.5f);
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void HybridPlannerCoastalRoofLandsOnDryGroundInsteadOfDiveableSea()
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("shore",      CreateQuadMesh(MeshType.Terrain,  0f, 20f, -12f, 12f, 0f, 0x2000UL));
+        scene.Meshes.Add("roof",       CreateBoxMesh(MeshType.FileMesh, new(0f, 1.8f, -5f), new(5f, 2.5f, 5f), 0x2000UL));
+        scene.Meshes.Add("dive-entry", CreateQuadMesh(MeshType.FileMesh, -20f, 0f, -12f, 12f, 0f, 0x802000UL));
+        scene.Meshes.Add("dive-exit",  CreateQuadMesh(MeshType.FileMesh, -20f, 0f, -12f, 12f, -1.5f, 0x1002000UL));
+        scene.Meshes.Add("seabed",     CreateQuadMesh(MeshType.Terrain,  -20f, 0f, -12f, 12f, -12f, 0x2000UL));
+
+        var groundData = new GroundNavBuilder().Build("test-coastal-roof", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-coastal-roof", scene, new());
+
+        try
+        {
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-coastal-roof", groundData, flightData, LogicalLinkSet.Empty);
+            var from          = new Vector3(-15f, 6f, 0f);
+            var to            = new Vector3(1.5f, 0.1f, 0f);
+
+            var path = hybridPlanner.Plan(navData, new(from, to, true, 0.5f, AllowDive: true, AllowGroundFallback: true, StartInFlight: true));
+
+            Assert.True(path.Succeeded);
+            Assert.Contains(path.Steps, step => step.Action == NavigationActionKind.Land);
+            Assert.Contains(path.Steps, step => step.Action == NavigationActionKind.Walk);
+            Assert.DoesNotContain(path.Steps, step => step.Action is NavigationActionKind.EnterDive or NavigationActionKind.ExitDive or NavigationActionKind.DiveMove);
+
+            var landStep = path.Steps.First(step => step.Action == NavigationActionKind.Land);
+            Assert.True(landStep.End.X >= 0f, $"Expected dry-land touchdown, got {landStep.End}");
+
+            foreach (var step in path.Steps.Where(step => step.Action == NavigationActionKind.Fly))
+            {
+                Assert.False(groundData.DiveLayer.IsAtOrBelowDiveSurface(step.Start));
+                Assert.False(groundData.DiveLayer.IsAtOrBelowDiveSurface(Vector3.Lerp(step.Start, step.End, 0.5f)));
+                Assert.False(groundData.DiveLayer.IsAtOrBelowDiveSurface(step.End));
+            }
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void HybridPlannerSurfaceFlightDoesNotDipIntoDiveableSea()
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("west-island", CreateQuadMesh(MeshType.Terrain, -22f, -12f, -12f, 12f, 0f, 0x2000UL));
+        scene.Meshes.Add("east-island", CreateQuadMesh(MeshType.Terrain, 12f, 22f, -12f, 12f, 0f, 0x2000UL));
+        scene.Meshes.Add("dive-entry",  CreateQuadMesh(MeshType.FileMesh, -12f, 12f, -12f, 12f, 0f, 0x802000UL));
+        scene.Meshes.Add("dive-exit",   CreateQuadMesh(MeshType.FileMesh, -12f, 12f, -12f, 12f, -1.5f, 0x1002000UL));
+        scene.Meshes.Add("seabed",      CreateQuadMesh(MeshType.Terrain, -12f, 12f, -12f, 12f, -15f, 0x2000UL));
+        scene.Meshes.Add("barrier",     CreateBoxMesh(MeshType.FileMesh, new(-2f, 0f, -18f), new(2f, 8f, 18f), 0x2000UL));
+
+        var groundData = new GroundNavBuilder().Build("test-sea-flight-no-dip", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-sea-flight-no-dip", scene, new());
+
+        try
+        {
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-sea-flight-no-dip", groundData, flightData, LogicalLinkSet.Empty);
+            var from          = new Vector3(-16f, 4f, 0f);
+            var to            = new Vector3(16f, 4f, 0f);
+
+            var path = hybridPlanner.Plan(navData, new(from, to, true, 0.5f, AllowDive: true, AllowGroundFallback: true, StartInFlight: true));
+
+            Assert.True(path.Succeeded);
+            Assert.DoesNotContain(path.Steps, step => step.Action is NavigationActionKind.EnterDive or NavigationActionKind.ExitDive or NavigationActionKind.DiveMove);
+
+            foreach (var step in path.Steps.Where(step => step.Action == NavigationActionKind.Fly))
+            {
+                Assert.False(groundData.DiveLayer.IsAtOrBelowDiveSurface(step.Start));
+                Assert.False(groundData.DiveLayer.IsAtOrBelowDiveSurface(Vector3.Lerp(step.Start, step.End, 0.5f)));
+                Assert.False(groundData.DiveLayer.IsAtOrBelowDiveSurface(step.End));
+            }
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void HybridPlannerSeaSurfaceDestinationStaysInFlightWithoutLanding()
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("dive-entry", CreateQuadMesh(MeshType.FileMesh, -20f, 0f, -12f, 12f, 0f, 0x802000UL));
+        scene.Meshes.Add("dive-exit",  CreateQuadMesh(MeshType.FileMesh, -20f, 0f, -12f, 12f, -1.5f, 0x1002000UL));
+        scene.Meshes.Add("seabed",     CreateQuadMesh(MeshType.Terrain, -20f, 0f, -12f, 12f, -12f, 0x2000UL));
+
+        var groundData = new GroundNavBuilder().Build("test-sea-surface-fly", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-sea-surface-fly", scene, new());
+
+        try
+        {
+            var hybridPlanner = CreateHybridPlanner();
+            var navData       = new NavData("test-sea-surface-fly", groundData, flightData, LogicalLinkSet.Empty);
+            var from          = new Vector3(-15f, 6f, 0f);
+            var to            = new Vector3(-5f, 0.8f, 0f);
+
+            var path = hybridPlanner.Plan(navData, new(from, to, true, 0.5f, AllowDive: true, AllowGroundFallback: true, StartInFlight: true));
+
+            Assert.True(path.Succeeded);
+            Assert.DoesNotContain(path.Steps, step => step.Action == NavigationActionKind.Land);
+            Assert.Equal(NavigationActionKind.Fly, path.Steps[^1].Action);
         }
         finally
         {

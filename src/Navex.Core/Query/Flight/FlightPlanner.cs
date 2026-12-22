@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using Navex.Core.Data;
 using Navex.Core.Data.Flight;
+using Navex.Core.Data.Ground;
 using Navex.Core.Extensions;
 using Navex.Core.Navigation.Enums;
 using Navex.Core.Plan;
@@ -313,11 +314,14 @@ public sealed class FlightPlanner : IFlightPlanner
 
         cancel.ThrowIfCancellationRequested();
 
-        var volume = data.Volume;
-        var graph  = data.Graph;
+        var volume       = data.Volume;
+        var graph        = data.Graph;
+        var surfaceFloor = request.SurfaceFloor is { HasDiveZones: true } f ?
+                               f :
+                               null;
 
-        var startOpt = FlightSpatialQuery.FindNearestOpenPoint(volume, request.Start,       SnapHalfExtents, cancel);
-        var endOpt   = FlightSpatialQuery.FindNearestOpenPoint(volume, request.Destination, SnapHalfExtents, cancel);
+        var startOpt = FlightSpatialQuery.FindNearestOpenPoint(volume, request.Start,       SnapHalfExtents, cancel, surfaceFloor);
+        var endOpt   = FlightSpatialQuery.FindNearestOpenPoint(volume, request.Destination, SnapHalfExtents, cancel, surfaceFloor);
 
         if (startOpt is not { } start ||
             endOpt is not { } end)
@@ -337,7 +341,7 @@ public sealed class FlightPlanner : IFlightPlanner
             );
         }
 
-        if (FlightSpatialQuery.HasLineOfSight(volume, start, end, request.Avoidance, cancel))
+        if (FlightSpatialQuery.HasLineOfSight(volume, start, end, request.Avoidance, cancel, surfaceFloor))
             return BuildResult(start, end, request.Destination, request.DestinationTolerance, [start, end], true);
 
         if (!graph.TryFindNode(volume, start, out var startNode) ||
@@ -346,14 +350,14 @@ public sealed class FlightPlanner : IFlightPlanner
 
         if (!graph.AreConnected(startNode, endNode))
         {
-            if (!TryReconcileDisconnectedEndpoints(volume, graph, request.Start, request.Destination, ref start, ref startNode, ref end, ref endNode, cancel))
+            if (!TryReconcileDisconnectedEndpoints(volume, graph, request.Start, request.Destination, ref start, ref startNode, ref end, ref endNode, surfaceFloor, cancel))
                 return NavigationPath.Failed(NavigationMode.Flight, request.Destination, request.DestinationTolerance);
 
-            if (FlightSpatialQuery.HasLineOfSight(volume, start, end, request.Avoidance, cancel))
+            if (FlightSpatialQuery.HasLineOfSight(volume, start, end, request.Avoidance, cancel, surfaceFloor))
                 return BuildResult(start, end, request.Destination, request.DestinationTolerance, [start, end], true);
         }
 
-        var anchors = FindHighLevelAnchors(volume, graph, start, end, startNode, endNode, request.Avoidance, cancel);
+        var anchors = FindHighLevelAnchors(volume, graph, start, end, startNode, endNode, request.Avoidance, surfaceFloor, cancel);
 
         if (anchors.Count < 2)
             return NavigationPath.Failed(NavigationMode.Flight, request.Destination, request.DestinationTolerance);
@@ -387,7 +391,7 @@ public sealed class FlightPlanner : IFlightPlanner
             {
                 var segEnd = anchors[targetIndex].Position;
 
-                if (!FlightSpatialQuery.HasLineOfSight(volume, segStart, segEnd, request.Avoidance, cancel))
+                if (!FlightSpatialQuery.HasLineOfSight(volume, segStart, segEnd, request.Avoidance, cancel, surfaceFloor))
                     continue;
 
                 AppendWaypoint(rawWaypoints, segEnd);
@@ -402,7 +406,7 @@ public sealed class FlightPlanner : IFlightPlanner
                 {
                     var segEnd = anchors[targetIndex].Position;
 
-                    if (!TryFindLocalVoxelPath(volume, segStart, segEnd, request.Avoidance, cancel, out var localPath))
+                    if (!TryFindLocalVoxelPath(volume, segStart, segEnd, request.Avoidance, surfaceFloor, cancel, out var localPath))
                         continue;
 
                     foreach (var pt in localPath)
@@ -421,8 +425,8 @@ public sealed class FlightPlanner : IFlightPlanner
             }
         }
 
-        var smoothed  = SmoothByLineOfSight(volume, rawWaypoints, request.Avoidance, cancel);
-        var tightened = TightenPath(volume, smoothed, request.Avoidance, cancel);
+        var smoothed  = SmoothByLineOfSight(volume, rawWaypoints, request.Avoidance, surfaceFloor, cancel);
+        var tightened = TightenPath(volume, smoothed, request.Avoidance, surfaceFloor, cancel);
 
         return tightened.Count < 2 ?
                    NavigationPath.Failed(NavigationMode.Flight, request.Destination, request.DestinationTolerance) :
@@ -438,6 +442,7 @@ public sealed class FlightPlanner : IFlightPlanner
         int                  startNode,
         int                  endNode,
         AvoidanceConstraint? avoidance,
+        DiveLayerData?       surfaceFloor,
         CancellationToken    cancel
     )
     {
@@ -483,7 +488,7 @@ public sealed class FlightPlanner : IFlightPlanner
                 continue;
 
             if (currentIdx != startNode)
-                ResolveLazyParent(volume, graph, scratch, currentIdx, avoidance);
+                ResolveLazyParent(volume, graph, scratch, currentIdx, avoidance, surfaceFloor);
 
             ref var current = ref states[currentIdx];
             current.Closed = true;
@@ -496,7 +501,7 @@ public sealed class FlightPlanner : IFlightPlanner
 
             if (currentIdx       != startNode &&
                 (iterations & 7) == 0         &&
-                FlightSpatialQuery.HasLineOfSight(volume, current.Position, end, avoidance, cancel))
+                FlightSpatialQuery.HasLineOfSight(volume, current.Position, end, avoidance, cancel, surfaceFloor))
             {
                 var directEndG = current.G + Vector3.Distance(current.Position, end);
                 var endVisited = scratch.IsVisited(endNode);
@@ -535,9 +540,18 @@ public sealed class FlightPlanner : IFlightPlanner
                     states[nextIdx].Closed)
                     continue;
 
+                if (surfaceFloor != null &&
+                    surfaceFloor.IsAtOrBelowDiveSurface(portal.PortalPoint))
+                    continue;
+
                 var nextPos = visited ?
                                   states[nextIdx].Position :
-                                  ResolveNodePosition(volume, graph, nextIdx, endNode, end, portal.PortalPoint);
+                                  ResolveNodePosition(volume, graph, nextIdx, endNode, end, portal.PortalPoint, surfaceFloor);
+
+                if (surfaceFloor != null &&
+                    surfaceFloor.IsAtOrBelowDiveSurface(nextPos))
+                    continue;
+
                 var avoidPenalty = ComputeAvoidancePenalty(parentPos, nextPos, avoidance);
                 var tentativeG   = parentG + Vector3.Distance(parentPos, nextPos) + avoidPenalty;
 
@@ -583,11 +597,13 @@ public sealed class FlightPlanner : IFlightPlanner
 
             if (state.NeedsLocalBridge)
             {
-                var portalPt = !volume.IsSolidWorld(state.BridgePortalPoint) ?
+                var portalPt = !volume.IsSolidWorld(state.BridgePortalPoint) &&
+                               (surfaceFloor == null || !surfaceFloor.IsAtOrBelowDiveSurface(state.BridgePortalPoint)) ?
                                    state.BridgePortalPoint :
-                                   FlightSpatialQuery.FindNearestOpenPoint(volume, state.BridgePortalPoint, PortalSnapHalfExtents, cancel);
+                                   FlightSpatialQuery.FindNearestOpenPoint(volume, state.BridgePortalPoint, PortalSnapHalfExtents, cancel, surfaceFloor);
 
-                if (portalPt is { } openPortalPt)
+                if (portalPt is { } openPortalPt &&
+                    (surfaceFloor == null || !surfaceFloor.IsAtOrBelowDiveSurface(openPortalPt)))
                     anchors.Add(new(openPortalPt, true));
             }
 
@@ -604,7 +620,8 @@ public sealed class FlightPlanner : IFlightPlanner
         FlightGraph            graph,
         HighLevelSearchScratch scratch,
         int                    currentIdx,
-        AvoidanceConstraint?   avoidance
+        AvoidanceConstraint?   avoidance,
+        DiveLayerData?         surfaceFloor
     )
     {
         var     states    = scratch.States;
@@ -616,7 +633,7 @@ public sealed class FlightPlanner : IFlightPlanner
 
         var parentPos = states[parentIdx].Position;
 
-        if (FlightSpatialQuery.HasLineOfSight(volume, parentPos, current.Position, avoidance))
+        if (FlightSpatialQuery.HasLineOfSight(volume, parentPos, current.Position, avoidance, default, surfaceFloor))
         {
             current.NeedsLocalBridge = false;
             return;
@@ -640,7 +657,7 @@ public sealed class FlightPlanner : IFlightPlanner
             var neighborPos = states[neighborIdx].Position;
             var neighborG   = states[neighborIdx].G;
 
-            if (FlightSpatialQuery.HasLineOfSight(volume, neighborPos, current.Position, avoidance))
+            if (FlightSpatialQuery.HasLineOfSight(volume, neighborPos, current.Position, avoidance, default, surfaceFloor))
             {
                 var directG = neighborG                                       +
                               Vector3.Distance(neighborPos, current.Position) +
@@ -654,6 +671,10 @@ public sealed class FlightPlanner : IFlightPlanner
 
                 continue;
             }
+
+            if (surfaceFloor != null &&
+                surfaceFloor.IsAtOrBelowDiveSurface(portal.PortalPoint))
+                continue;
 
             var bridgeG = neighborG                                                                  +
                           Vector3.Distance(neighborPos,        portal.PortalPoint)                   +
@@ -689,12 +710,13 @@ public sealed class FlightPlanner : IFlightPlanner
 
     private static Vector3 ResolveNodePosition
     (
-        FlightVolume volume,
-        FlightGraph  graph,
-        int          nodeIndex,
-        int          endNode,
-        Vector3      end,
-        Vector3      fallbackPortalPoint
+        FlightVolume   volume,
+        FlightGraph    graph,
+        int            nodeIndex,
+        int            endNode,
+        Vector3        end,
+        Vector3        fallbackPortalPoint,
+        DiveLayerData? surfaceFloor
     )
     {
         if (nodeIndex == endNode)
@@ -702,17 +724,32 @@ public sealed class FlightPlanner : IFlightPlanner
 
         var center = graph.Nodes[nodeIndex].Center;
 
-        if (graph.TryFindNode(volume, center, out var centerNode) &&
-            centerNode == nodeIndex)
+        if (surfaceFloor != null &&
+            surfaceFloor.TryGetDiveSurfaceY(center.X, center.Z, out var surfaceY) &&
+            center.Y <= surfaceY)
+        {
+            var lifted = center with
+            {
+                Y = surfaceY + 0.75f
+            };
+
+            if (!volume.IsSolidWorld(lifted)                          &&
+                graph.TryFindNode(volume, lifted, out var liftedNode) &&
+                liftedNode == nodeIndex)
+                return lifted;
+        }
+        else if (graph.TryFindNode(volume, center, out var centerNode) &&
+                 centerNode == nodeIndex)
             return center;
 
         var componentId = graph.Nodes[nodeIndex].ComponentId;
 
-        if (graph.TryFindNode(volume, fallbackPortalPoint, out var portalNode) &&
+        if ((surfaceFloor == null || !surfaceFloor.IsAtOrBelowDiveSurface(fallbackPortalPoint)) &&
+            graph.TryFindNode(volume, fallbackPortalPoint, out var portalNode)                   &&
             graph.Nodes[portalNode].ComponentId == componentId)
             return fallbackPortalPoint;
 
-        return FlightSpatialQuery.FindNearestOpenPointInComponent(volume, graph, fallbackPortalPoint, PortalSnapHalfExtents, componentId) ??
+        return FlightSpatialQuery.FindNearestOpenPointInComponent(volume, graph, fallbackPortalPoint, PortalSnapHalfExtents, componentId, default, surfaceFloor) ??
                fallbackPortalPoint;
     }
 
@@ -726,16 +763,17 @@ public sealed class FlightPlanner : IFlightPlanner
         ref int           startNode,
         ref Vector3       end,
         ref int           endNode,
+        DiveLayerData?    surfaceFloor,
         CancellationToken cancel
     )
     {
         var endComponent   = graph.Nodes[endNode].ComponentId;
         var startComponent = graph.Nodes[startNode].ComponentId;
         var altStart = volume.IsSolidWorld(requestedStart) ?
-                           FlightSpatialQuery.FindNearestOpenPointInComponent(volume, graph, requestedStart, ReconcileSolidHalfExtents, endComponent, cancel) :
+                           FlightSpatialQuery.FindNearestOpenPointInComponent(volume, graph, requestedStart, ReconcileSolidHalfExtents, endComponent, cancel, surfaceFloor) :
                            null;
         var altEnd = volume.IsSolidWorld(requestedEnd) ?
-                         FlightSpatialQuery.FindNearestOpenPointInComponent(volume, graph, requestedEnd, ReconcileSolidHalfExtents, startComponent, cancel) :
+                         FlightSpatialQuery.FindNearestOpenPointInComponent(volume, graph, requestedEnd, ReconcileSolidHalfExtents, startComponent, cancel, surfaceFloor) :
                          null;
 
         var altStartNode = FlightGraph.NO_NODE;
@@ -772,6 +810,7 @@ public sealed class FlightPlanner : IFlightPlanner
         Vector3              start,
         Vector3              end,
         AvoidanceConstraint? avoidance,
+        DiveLayerData?       surfaceFloor,
         CancellationToken    cancel,
         out List<Vector3>    path
     )
@@ -780,6 +819,10 @@ public sealed class FlightPlanner : IFlightPlanner
         var backwardScratch = BackwardBrickScratch ??= new();
         path = forwardScratch.PathBuffer;
         path.Clear();
+
+        if (surfaceFloor != null &&
+            (surfaceFloor.IsAtOrBelowDiveSurface(start) || surfaceFloor.IsAtOrBelowDiveSurface(end)))
+            return false;
 
         if (!volume.TryWorldToVoxel(start, out var sx, out var sy, out var sz) ||
             !volume.TryWorldToVoxel(end,   out var ex, out var ey, out var ez) ||
@@ -806,21 +849,46 @@ public sealed class FlightPlanner : IFlightPlanner
         var sL1    = GetL1Cell(volume, sbx, sby, sbz);
         var eL1    = GetL1Cell(volume, ebx, eby, ebz);
 
+        Span<ulong> tmpEmpty   = stackalloc ulong[FlightVolume.LEAF_WORDS_PER_BRICK];
         Span<ulong> tmpReached = stackalloc ulong[FlightVolume.LEAF_WORDS_PER_BRICK];
-        var sComp = sL1 > 0 ?
-                        FloodFillBrick(volume, sL1, sLocal, tmpReached) :
-                        0;
-        var eComp = eL1 > 0 ?
-                        FloodFillBrick(volume, eL1, eLocal, tmpReached) :
-                        0;
+        int         sComp;
+
+        if (sL1 > 0 ||
+            surfaceFloor != null)
+        {
+            if (!FillBrickEmptyWords(volume, sL1, sbx, sby, sbz, surfaceFloor, tmpEmpty))
+                return false;
+
+            sComp = sL1 == FlightVolume.CELL_EMPTY && IsAllEmpty(tmpEmpty) ?
+                        0 :
+                        FloodFillBrickMasked(tmpEmpty, sLocal, tmpReached);
+        }
+        else
+            sComp = 0;
+
+        int eComp;
+
+        if (eL1 > 0 ||
+            surfaceFloor != null)
+        {
+            if (!FillBrickEmptyWords(volume, eL1, ebx, eby, ebz, surfaceFloor, tmpEmpty))
+                return false;
+
+            eComp = eL1 == FlightVolume.CELL_EMPTY && IsAllEmpty(tmpEmpty) ?
+                        0 :
+                        FloodFillBrickMasked(tmpEmpty, eLocal, tmpReached);
+        }
+        else
+            eComp = 0;
 
         var startKey = PackBrickKey(sbx, sby, sbz, sComp);
         var endKey   = PackBrickKey(ebx, eby, ebz, eComp);
 
         if (startKey == endKey)
         {
-            if (sL1 > 0)
-                ExtractBrickPath(volume, sL1, sbx, sby, sbz, sLocal, eLocal, avoidance, forwardScratch, path);
+            if (sL1 > 0 ||
+                surfaceFloor != null)
+                ExtractBrickPath(volume, sL1, sbx, sby, sbz, sLocal, eLocal, avoidance, surfaceFloor, forwardScratch, path);
 
             AppendWaypoint(path, end);
             return true;
@@ -853,6 +921,8 @@ public sealed class FlightPlanner : IFlightPlanner
         var meetBackwardIndex = -1;
         var iterations        = 0;
 
+        Span<ulong> curEmpty       = stackalloc ulong[FlightVolume.LEAF_WORDS_PER_BRICK];
+        Span<ulong> nbEmpty        = stackalloc ulong[FlightVolume.LEAF_WORDS_PER_BRICK];
         Span<ulong> curReached     = stackalloc ulong[FlightVolume.LEAF_WORDS_PER_BRICK];
         Span<ulong> nbReached      = stackalloc ulong[FlightVolume.LEAF_WORDS_PER_BRICK];
         Span<ulong> nbEntryPending = stackalloc ulong[FlightVolume.LEAF_WORDS_PER_BRICK];
@@ -886,6 +956,9 @@ public sealed class FlightPlanner : IFlightPlanner
                         brickStepY,
                         hasAvoid,
                         avoidance,
+                        surfaceFloor,
+                        curEmpty,
+                        nbEmpty,
                         curReached,
                         nbReached,
                         nbEntryPending,
@@ -910,6 +983,9 @@ public sealed class FlightPlanner : IFlightPlanner
                          brickStepY,
                          hasAvoid,
                          avoidance,
+                         surfaceFloor,
+                         curEmpty,
+                         nbEmpty,
                          curReached,
                          nbReached,
                          nbEntryPending,
@@ -933,6 +1009,7 @@ public sealed class FlightPlanner : IFlightPlanner
             eLocal,
             end,
             avoidance,
+            surfaceFloor,
             path
         );
         return path.Count > 0;
@@ -954,6 +1031,9 @@ public sealed class FlightPlanner : IFlightPlanner
         float                   brickStepY,
         bool                    hasAvoid,
         AvoidanceConstraint?    avoidance,
+        DiveLayerData?          surfaceFloor,
+        Span<ulong>             curEmpty,
+        Span<ulong>             nbEmpty,
         Span<ulong>             curReached,
         Span<ulong>             nbReached,
         Span<ulong>             nbEntryPending,
@@ -989,8 +1069,18 @@ public sealed class FlightPlanner : IFlightPlanner
                             BrickToWorldCenter(volume, bx, by, bz) :
                             Vector3.Zero;
 
-        if (curL1 > 0)
-            FloodFillBrick(volume, curL1, compId, curReached);
+        if (curL1 > 0 ||
+            surfaceFloor != null)
+        {
+            if (!FillBrickEmptyWords(volume, curL1, bx, by, bz, surfaceFloor, curEmpty))
+                return false;
+
+            if (curL1 == FlightVolume.CELL_EMPTY &&
+                IsAllEmpty(curEmpty))
+                curReached.Fill(ulong.MaxValue);
+            else
+                FloodFillBrickMasked(curEmpty, compId, curReached);
+        }
         else
             curReached.Fill(ulong.MaxValue);
 
@@ -1022,7 +1112,18 @@ public sealed class FlightPlanner : IFlightPlanner
                                    0f;
             var tentativeG = currentG + stepDist + avoidPenalty;
 
-            if (nbL1 == FlightVolume.CELL_EMPTY)
+            var isFullyEmpty = nbL1 == FlightVolume.CELL_EMPTY && surfaceFloor == null;
+
+            if (nbL1 == FlightVolume.CELL_EMPTY &&
+                surfaceFloor != null)
+            {
+                if (!FillBrickEmptyWords(volume, nbL1, nbx, nby, nbz, surfaceFloor, nbEmpty))
+                    continue;
+
+                isFullyEmpty = IsAllEmpty(nbEmpty);
+            }
+
+            if (isFullyEmpty)
             {
                 var exitLocal = FindAnyExitVoxelOnFace(curReached, dir);
 
@@ -1051,14 +1152,18 @@ public sealed class FlightPlanner : IFlightPlanner
                 continue;
             }
 
-            if (!ComputeFaceEntryOverlap(volume, curReached, nbL1, dir, nbEntryPending))
+            if (nbL1 > 0 &&
+                !FillBrickEmptyWords(volume, nbL1, nbx, nby, nbz, surfaceFloor, nbEmpty))
+                continue;
+
+            if (!ComputeFaceEntryOverlap(curReached, nbEmpty, dir, nbEntryPending))
                 continue;
 
             for (var y = 0; y < FlightVolume.LEAF_WORDS_PER_BRICK; ++y)
                 while (nbEntryPending[y] != 0UL)
                 {
                     var entryLocal = (y << 6) | BitOperations.TrailingZeroCount(nbEntryPending[y]);
-                    var nbComp     = FloodFillBrick(volume, nbL1, entryLocal, nbReached);
+                    var nbComp     = FloodFillBrickMasked(nbEmpty, entryLocal, nbReached);
 
                     for (var cy = 0; cy < FlightVolume.LEAF_WORDS_PER_BRICK; ++cy)
                         nbEntryPending[cy] &= ~nbReached[cy];
@@ -1151,6 +1256,7 @@ public sealed class FlightPlanner : IFlightPlanner
         int                     endLocal,
         Vector3                 end,
         AvoidanceConstraint?    avoidance,
+        DiveLayerData?          surfaceFloor,
         List<Vector3>           path
     )
     {
@@ -1219,8 +1325,9 @@ public sealed class FlightPlanner : IFlightPlanner
                 step.ExitLocal  < 0)
                 continue;
 
-            if (l1Val > 0)
-                ExtractBrickPath(volume, l1Val, bx, by, bz, step.EntryLocal, step.ExitLocal, avoidance, forwardScratch, path);
+            if (l1Val > 0 ||
+                surfaceFloor != null)
+                ExtractBrickPath(volume, l1Val, bx, by, bz, step.EntryLocal, step.ExitLocal, avoidance, surfaceFloor, forwardScratch, path);
             else
                 AppendWaypoint(path, LocalVoxelToWorldCenter(volume, bx, by, bz, step.ExitLocal));
         }
@@ -1228,25 +1335,92 @@ public sealed class FlightPlanner : IFlightPlanner
         AppendWaypoint(path, end);
     }
 
-    private static int FloodFillBrick
+    private static bool FillBrickEmptyWords
     (
-        FlightVolume volume,
-        int          l1Val,
-        int          seedLocalIdx,
-        Span<ulong>  reached
+        FlightVolume   volume,
+        int            l1Val,
+        int            bx,
+        int            by,
+        int            bz,
+        DiveLayerData? surfaceFloor,
+        Span<ulong>    empty
     )
     {
-        var wordBase = (l1Val - 1) * FlightVolume.LEAF_WORDS_PER_BRICK;
-        var l2       = volume.L2Bits.AsSpan(wordBase, FlightVolume.LEAF_WORDS_PER_BRICK);
-
-        Span<ulong> empty = stackalloc ulong[FlightVolume.LEAF_WORDS_PER_BRICK];
-
-        for (var y = 0; y < FlightVolume.LEAF_WORDS_PER_BRICK; ++y)
+        if (l1Val == FlightVolume.CELL_SOLID)
         {
-            empty[y]   = ~l2[y];
-            reached[y] = 0UL;
+            empty.Clear();
+            return false;
         }
 
+        if (l1Val == FlightVolume.CELL_EMPTY)
+            empty.Fill(ulong.MaxValue);
+        else
+        {
+            var wordBase = (l1Val - 1) * FlightVolume.LEAF_WORDS_PER_BRICK;
+            var l2       = volume.L2Bits.AsSpan(wordBase, FlightVolume.LEAF_WORDS_PER_BRICK);
+
+            for (var y = 0; y < FlightVolume.LEAF_WORDS_PER_BRICK; ++y)
+                empty[y] = ~l2[y];
+        }
+
+        if (surfaceFloor != null)
+        {
+            var baseX = bx << FlightVolume.BLOCK_SHIFT;
+            var baseY = by << FlightVolume.BLOCK_SHIFT;
+            var baseZ = bz << FlightVolume.BLOCK_SHIFT;
+
+            for (var lz = 0; lz < FlightVolume.BLOCK_DIM; ++lz)
+            {
+                var worldZ = volume.BoundsMin.Z + ((baseZ + lz + 0.5f) * volume.LeafCellSize);
+
+                for (var lx = 0; lx < FlightVolume.BLOCK_DIM; ++lx)
+                {
+                    var worldX = volume.BoundsMin.X + ((baseX + lx + 0.5f) * volume.LeafCellSize);
+
+                    if (!surfaceFloor.TryGetDiveSurfaceY(worldX, worldZ, out var floorY))
+                        continue;
+
+                    var bitMask = ~(1UL << ((lz << FlightVolume.BLOCK_SHIFT) | lx));
+
+                    for (var ly = 0; ly < FlightVolume.BLOCK_DIM; ++ly)
+                    {
+                        var worldY = volume.BoundsMin.Y + ((baseY + ly + 0.5f) * volume.LeafCellHeight);
+
+                        if (worldY <= floorY)
+                            empty[ly] &= bitMask;
+                    }
+                }
+            }
+        }
+
+        for (var y = 0; y < FlightVolume.LEAF_WORDS_PER_BRICK; ++y)
+            if (empty[y] != 0UL)
+                return true;
+
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsAllEmpty
+    (
+        ReadOnlySpan<ulong> empty
+    )
+    {
+        for (var y = 0; y < FlightVolume.LEAF_WORDS_PER_BRICK; ++y)
+            if (empty[y] != ulong.MaxValue)
+                return false;
+
+        return true;
+    }
+
+    private static int FloodFillBrickMasked
+    (
+        ReadOnlySpan<ulong> empty,
+        int                 seedLocalIdx,
+        Span<ulong>         reached
+    )
+    {
+        reached.Clear();
         reached[seedLocalIdx >> 6] = 1UL << (seedLocalIdx & 63);
 
         while (true)
@@ -1307,6 +1481,7 @@ public sealed class FlightPlanner : IFlightPlanner
         int                     entryLocal,
         int                     exitLocal,
         AvoidanceConstraint?    avoidance,
+        DiveLayerData?          surfaceFloor,
         LocalBrickSearchScratch scratch,
         List<Vector3>           path
     )
@@ -1317,19 +1492,16 @@ public sealed class FlightPlanner : IFlightPlanner
         var entryPos = LocalVoxelToWorldCenter(volume, bx, by, bz, entryLocal);
         var exitPos  = LocalVoxelToWorldCenter(volume, bx, by, bz, exitLocal);
 
-        if (FlightSpatialQuery.HasLineOfSight(volume, entryPos, exitPos, avoidance))
+        if (FlightSpatialQuery.HasLineOfSight(volume, entryPos, exitPos, avoidance, default, surfaceFloor))
         {
             AppendWaypoint(path, exitPos);
             return;
         }
 
-        var wordBase = (l1Val - 1) * FlightVolume.LEAF_WORDS_PER_BRICK;
-        var l2       = volume.L2Bits.AsSpan(wordBase, FlightVolume.LEAF_WORDS_PER_BRICK);
-
         Span<ulong> empty = stackalloc ulong[FlightVolume.LEAF_WORDS_PER_BRICK];
 
-        for (var y = 0; y < FlightVolume.LEAF_WORDS_PER_BRICK; ++y)
-            empty[y] = ~l2[y];
+        if (!FillBrickEmptyWords(volume, l1Val, bx, by, bz, surfaceFloor, empty))
+            return;
 
         var layers = scratch.BfsLayers;
         Array.Clear(layers, 0, FlightVolume.LEAF_WORDS_PER_BRICK);
@@ -1476,14 +1648,12 @@ public sealed class FlightPlanner : IFlightPlanner
 
     private static bool ComputeFaceEntryOverlap
     (
-        FlightVolume        volume,
         ReadOnlySpan<ulong> curReached,
-        int                 nbL1,
+        ReadOnlySpan<ulong> nbEmpty,
         int                 dir,
         Span<ulong>         nbEntryPending
     )
     {
-        var nbL2 = volume.L2Bits.AsSpan((nbL1 - 1) * FlightVolume.LEAF_WORDS_PER_BRICK, FlightVolume.LEAF_WORDS_PER_BRICK);
         nbEntryPending.Clear();
 
         var any = false;
@@ -1493,7 +1663,7 @@ public sealed class FlightPlanner : IFlightPlanner
             case 0:
                 for (var y = 0; y < FlightVolume.LEAF_WORDS_PER_BRICK; ++y)
                 {
-                    var overlap = ((curReached[y] & BITBOARD_COL_X7) >> 7) & ~nbL2[y] & BITBOARD_COL_X0;
+                    var overlap = ((curReached[y] & BITBOARD_COL_X7) >> 7) & nbEmpty[y] & BITBOARD_COL_X0;
                     nbEntryPending[y] = overlap;
 
                     if (overlap != 0UL)
@@ -1504,7 +1674,7 @@ public sealed class FlightPlanner : IFlightPlanner
             case 1:
                 for (var y = 0; y < FlightVolume.LEAF_WORDS_PER_BRICK; ++y)
                 {
-                    var overlap = ((curReached[y] & BITBOARD_COL_X0) << 7) & ~nbL2[y] & BITBOARD_COL_X7;
+                    var overlap = ((curReached[y] & BITBOARD_COL_X0) << 7) & nbEmpty[y] & BITBOARD_COL_X7;
                     nbEntryPending[y] = overlap;
 
                     if (overlap != 0UL)
@@ -1513,15 +1683,15 @@ public sealed class FlightPlanner : IFlightPlanner
 
                 return any;
             case 2:
-                nbEntryPending[0] = curReached[7] & ~nbL2[0];
+                nbEntryPending[0] = curReached[7] & nbEmpty[0];
                 return nbEntryPending[0] != 0UL;
             case 3:
-                nbEntryPending[7] = curReached[0] & ~nbL2[7];
+                nbEntryPending[7] = curReached[0] & nbEmpty[7];
                 return nbEntryPending[7] != 0UL;
             case 4:
                 for (var y = 0; y < FlightVolume.LEAF_WORDS_PER_BRICK; ++y)
                 {
-                    var overlap = (curReached[y] >> 56) & ~nbL2[y] & BITBOARD_ROW_Z0;
+                    var overlap = (curReached[y] >> 56) & nbEmpty[y] & BITBOARD_ROW_Z0;
                     nbEntryPending[y] = overlap;
 
                     if (overlap != 0UL)
@@ -1532,7 +1702,7 @@ public sealed class FlightPlanner : IFlightPlanner
             default:
                 for (var y = 0; y < FlightVolume.LEAF_WORDS_PER_BRICK; ++y)
                 {
-                    var overlap = ((curReached[y] & BITBOARD_ROW_Z0) << 56) & ~nbL2[y] & BITBOARD_ROW_Z7;
+                    var overlap = ((curReached[y] & BITBOARD_ROW_Z0) << 56) & nbEmpty[y] & BITBOARD_ROW_Z7;
                     nbEntryPending[y] = overlap;
 
                     if (overlap != 0UL)
@@ -1635,6 +1805,7 @@ public sealed class FlightPlanner : IFlightPlanner
         FlightVolume         volume,
         List<Vector3>        waypoints,
         AvoidanceConstraint? avoidance,
+        DiveLayerData?       surfaceFloor,
         CancellationToken    cancel
     )
     {
@@ -1656,7 +1827,7 @@ public sealed class FlightPlanner : IFlightPlanner
             var furthest = anchorIndex + 1;
 
             for (var candidate = waypoints.Count - 1; candidate > anchorIndex + 1; --candidate)
-                if (FlightSpatialQuery.HasLineOfSight(volume, anchor, waypoints[candidate], avoidance, cancel))
+                if (FlightSpatialQuery.HasLineOfSight(volume, anchor, waypoints[candidate], avoidance, cancel, surfaceFloor))
                 {
                     furthest = candidate;
                     break;
@@ -1674,6 +1845,7 @@ public sealed class FlightPlanner : IFlightPlanner
         FlightVolume         volume,
         List<Vector3>        waypoints,
         AvoidanceConstraint? avoidance,
+        DiveLayerData?       surfaceFloor,
         CancellationToken    cancel
     )
     {
@@ -1686,8 +1858,8 @@ public sealed class FlightPlanner : IFlightPlanner
         {
             cancel.ThrowIfCancellationRequested();
 
-            var changed = PullCornersTowardChord(volume, current, avoidance, cancel);
-            var cut     = CutWideCorners(volume, current, avoidance, cancel, out var didCut);
+            var changed = PullCornersTowardChord(volume, current, avoidance, surfaceFloor, cancel);
+            var cut     = CutWideCorners(volume, current, avoidance, surfaceFloor, cancel, out var didCut);
 
             if (didCut)
             {
@@ -1698,7 +1870,7 @@ public sealed class FlightPlanner : IFlightPlanner
             if (!changed)
                 break;
 
-            current = SmoothByLineOfSight(volume, current, avoidance, cancel);
+            current = SmoothByLineOfSight(volume, current, avoidance, surfaceFloor, cancel);
 
             if (current.Count <= 2)
                 break;
@@ -1712,6 +1884,7 @@ public sealed class FlightPlanner : IFlightPlanner
         FlightVolume         volume,
         List<Vector3>        waypoints,
         AvoidanceConstraint? avoidance,
+        DiveLayerData?       surfaceFloor,
         CancellationToken    cancel
     )
     {
@@ -1726,7 +1899,7 @@ public sealed class FlightPlanner : IFlightPlanner
             var b = waypoints[index];
             var c = waypoints[index + 1];
 
-            if (FlightSpatialQuery.HasLineOfSight(volume, a, c, avoidance, cancel))
+            if (FlightSpatialQuery.HasLineOfSight(volume, a, c, avoidance, cancel, surfaceFloor))
             {
                 waypoints.RemoveAt(index);
                 changed = true;
@@ -1760,7 +1933,7 @@ public sealed class FlightPlanner : IFlightPlanner
                 var mid       = (lo + hi) * 0.5f;
                 var candidate = Vector3.Lerp(b, chord, mid);
 
-                if (CanPassCorner(volume, a, candidate, c, avoidance))
+                if (CanPassCorner(volume, a, candidate, c, avoidance, surfaceFloor))
                 {
                     bestT = mid;
                     lo    = mid;
@@ -1771,7 +1944,7 @@ public sealed class FlightPlanner : IFlightPlanner
 
             if (bestT > 0f)
             {
-                var pulled = ApplyCornerSafetyMargin(volume, a, b, chord, c, bestT, avoidance);
+                var pulled = ApplyCornerSafetyMargin(volume, a, b, chord, c, bestT, avoidance, surfaceFloor);
 
                 if (Vector3.DistanceSquared(b, pulled) > 1e-4f)
                 {
@@ -1791,6 +1964,7 @@ public sealed class FlightPlanner : IFlightPlanner
         FlightVolume         volume,
         List<Vector3>        waypoints,
         AvoidanceConstraint? avoidance,
+        DiveLayerData?       surfaceFloor,
         CancellationToken    cancel,
         out bool             didCut
     )
@@ -1846,9 +2020,10 @@ public sealed class FlightPlanner : IFlightPlanner
                 var pA  = Vector3.Lerp(b, a, mid);
                 var pC  = Vector3.Lerp(b, c, mid);
 
-                if (!volume.IsSolidWorld(pA) &&
-                    !volume.IsSolidWorld(pC) &&
-                    FlightSpatialQuery.HasLineOfSight(volume, pA, pC, avoidance))
+                if (!volume.IsSolidWorld(pA)                                                           &&
+                    !volume.IsSolidWorld(pC)                                                           &&
+                    (surfaceFloor == null || (!surfaceFloor.IsAtOrBelowDiveSurface(pA) && !surfaceFloor.IsAtOrBelowDiveSurface(pC))) &&
+                    FlightSpatialQuery.HasLineOfSight(volume, pA, pC, avoidance, default, surfaceFloor))
                 {
                     bestT = mid;
                     lo    = mid;
@@ -1884,7 +2059,8 @@ public sealed class FlightPlanner : IFlightPlanner
 
             if (volume.IsSolidWorld(cutA) ||
                 volume.IsSolidWorld(cutC) ||
-                !FlightSpatialQuery.HasLineOfSight(volume, cutA, cutC, avoidance))
+                (surfaceFloor != null && (surfaceFloor.IsAtOrBelowDiveSurface(cutA) || surfaceFloor.IsAtOrBelowDiveSurface(cutC))) ||
+                !FlightSpatialQuery.HasLineOfSight(volume, cutA, cutC, avoidance, default, surfaceFloor))
             {
                 if (result != null)
                     AppendWaypoint(result, b);
@@ -1931,20 +2107,22 @@ public sealed class FlightPlanner : IFlightPlanner
         Vector3              a,
         Vector3              corner,
         Vector3              c,
-        AvoidanceConstraint? avoidance
+        AvoidanceConstraint? avoidance,
+        DiveLayerData?       surfaceFloor
     )
     {
-        if (volume.IsSolidWorld(corner))
+        if (volume.IsSolidWorld(corner) ||
+            (surfaceFloor != null && surfaceFloor.IsAtOrBelowDiveSurface(corner)))
             return false;
 
         if (Vector3.DistanceSquared(a, corner) <= Vector3.DistanceSquared(corner, c))
         {
-            return FlightSpatialQuery.HasLineOfSight(volume, a,      corner, avoidance) &&
-                   FlightSpatialQuery.HasLineOfSight(volume, corner, c,      avoidance);
+            return FlightSpatialQuery.HasLineOfSight(volume, a,      corner, avoidance, default, surfaceFloor) &&
+                   FlightSpatialQuery.HasLineOfSight(volume, corner, c,      avoidance, default, surfaceFloor);
         }
 
-        return FlightSpatialQuery.HasLineOfSight(volume, corner, c,      avoidance) &&
-               FlightSpatialQuery.HasLineOfSight(volume, a,      corner, avoidance);
+        return FlightSpatialQuery.HasLineOfSight(volume, corner, c,      avoidance, default, surfaceFloor) &&
+               FlightSpatialQuery.HasLineOfSight(volume, a,      corner, avoidance, default, surfaceFloor);
     }
 
     private static Vector3 ApplyCornerSafetyMargin
@@ -1955,7 +2133,8 @@ public sealed class FlightPlanner : IFlightPlanner
         Vector3              chord,
         Vector3              c,
         float                bestT,
-        AvoidanceConstraint? avoidance
+        AvoidanceConstraint? avoidance,
+        DiveLayerData?       surfaceFloor
     )
     {
         var pulled = Vector3.Lerp(b, chord, bestT);
@@ -1970,7 +2149,7 @@ public sealed class FlightPlanner : IFlightPlanner
 
         var safeT     = bestT * ((pullDist - CORNER_SAFETY_MARGIN) / pullDist);
         var candidate = Vector3.Lerp(b, chord, safeT);
-        return CanPassCorner(volume, a, candidate, c, avoidance) ?
+        return CanPassCorner(volume, a, candidate, c, avoidance, surfaceFloor) ?
                    candidate :
                    pulled;
     }

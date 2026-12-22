@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using Navex.Core.Data;
 using Navex.Core.Data.Flight;
+using Navex.Core.Data.Ground;
 using Navex.Core.Extensions;
 
 namespace Navex.Core.Query.Flight;
@@ -161,9 +162,10 @@ public sealed class FlightSpatialQuery : IFlightSpatialQuery
         FlightVolume      volume,
         Vector3           point,
         Vector3           halfExtents,
-        CancellationToken cancel = default
+        CancellationToken cancel       = default,
+        DiveLayerData?    surfaceFloor = null
     ) =>
-        FindNearestOpenPointCore(volume, null, point, halfExtents, -1, cancel);
+        FindNearestOpenPointCore(volume, null, point, halfExtents, -1, cancel, surfaceFloor);
 
     internal static Vector3? FindNearestOpenPointInComponent
     (
@@ -172,9 +174,10 @@ public sealed class FlightSpatialQuery : IFlightSpatialQuery
         Vector3           point,
         Vector3           halfExtents,
         int               requiredComponentId,
-        CancellationToken cancel = default
+        CancellationToken cancel       = default,
+        DiveLayerData?    surfaceFloor = null
     ) =>
-        FindNearestOpenPointCore(volume, graph, point, halfExtents, requiredComponentId, cancel);
+        FindNearestOpenPointCore(volume, graph, point, halfExtents, requiredComponentId, cancel, surfaceFloor);
 
     private static Vector3? FindNearestOpenPointCore
     (
@@ -183,15 +186,21 @@ public sealed class FlightSpatialQuery : IFlightSpatialQuery
         Vector3           point,
         Vector3           halfExtents,
         int               requiredComponentId,
-        CancellationToken cancel
+        CancellationToken cancel,
+        DiveLayerData?    surfaceFloor
     )
     {
         if (!point.IsFinite() ||
             !halfExtents.IsFinite())
             return null;
 
+        var floor = surfaceFloor is { HasDiveZones: true } f ?
+                        f :
+                        null;
+
         if (volume.TryWorldToVoxel(point, out var cx, out var cy, out var cz) &&
-            IsMatchingOpenVoxel(volume, graph, cx, cy, cz, requiredComponentId))
+            IsMatchingOpenVoxel(volume, graph, cx, cy, cz, requiredComponentId) &&
+            (floor == null || !floor.IsAtOrBelowDiveSurface(point)))
             return point;
 
         var clampedX = Math.Clamp(point.X, volume.BoundsMin.X, volume.BoundsMax.X);
@@ -202,7 +211,13 @@ public sealed class FlightSpatialQuery : IFlightSpatialQuery
         cz = Math.Clamp((int)MathF.Floor((clampedZ - volume.BoundsMin.Z) * volume.InvLeafCellSize),   0, volume.TotalVoxelsZ - 1);
 
         if (IsMatchingOpenVoxel(volume, graph, cx, cy, cz, requiredComponentId))
-            return volume.VoxelToWorldCenter(cx, cy, cz);
+        {
+            var centerCandidate = volume.VoxelToWorldCenter(cx, cy, cz);
+
+            if (floor == null ||
+                !floor.IsAtOrBelowDiveSurface(centerCandidate))
+                return centerCandidate;
+        }
 
         var maxRx       = Math.Max(0,     (int)MathF.Ceiling(halfExtents.X * volume.InvLeafCellSize));
         var maxRy       = Math.Max(0,     (int)MathF.Ceiling(halfExtents.Y * volume.InvLeafCellHeight));
@@ -246,7 +261,12 @@ public sealed class FlightSpatialQuery : IFlightSpatialQuery
                                 continue;
 
                             var candidate = volume.VoxelToWorldCenter(x, y, z);
-                            var score     = ComputeSnapScore(point, candidate);
+
+                            if (floor != null &&
+                                floor.IsAtOrBelowDiveSurface(candidate))
+                                continue;
+
+                            var score = ComputeSnapScore(point, candidate);
 
                             if (score < bestScore)
                             {
@@ -264,13 +284,18 @@ public sealed class FlightSpatialQuery : IFlightSpatialQuery
                             IsMatchingOpenVoxel(volume, graph, leftX, y, z, requiredComponentId))
                         {
                             var candidate = volume.VoxelToWorldCenter(leftX, y, z);
-                            var score     = ComputeSnapScore(point, candidate);
 
-                            if (score < bestScore)
+                            if (floor == null ||
+                                !floor.IsAtOrBelowDiveSurface(candidate))
                             {
-                                bestScore = score;
-                                bestPoint = candidate;
-                                found     = true;
+                                var score = ComputeSnapScore(point, candidate);
+
+                                if (score < bestScore)
+                                {
+                                    bestScore = score;
+                                    bestPoint = candidate;
+                                    found     = true;
+                                }
                             }
                         }
 
@@ -280,13 +305,18 @@ public sealed class FlightSpatialQuery : IFlightSpatialQuery
                             IsMatchingOpenVoxel(volume, graph, rightX, y, z, requiredComponentId))
                         {
                             var candidate = volume.VoxelToWorldCenter(rightX, y, z);
-                            var score     = ComputeSnapScore(point, candidate);
 
-                            if (score < bestScore)
+                            if (floor == null ||
+                                !floor.IsAtOrBelowDiveSurface(candidate))
                             {
-                                bestScore = score;
-                                bestPoint = candidate;
-                                found     = true;
+                                var score = ComputeSnapScore(point, candidate);
+
+                                if (score < bestScore)
+                                {
+                                    bestScore = score;
+                                    bestPoint = candidate;
+                                    found     = true;
+                                }
                             }
                         }
                     }
@@ -370,11 +400,16 @@ public sealed class FlightSpatialQuery : IFlightSpatialQuery
         Vector3              from,
         Vector3              to,
         AvoidanceConstraint? avoidance,
-        CancellationToken    cancel = default
+        CancellationToken    cancel       = default,
+        DiveLayerData?       surfaceFloor = null
     )
     {
         if (!from.IsFinite() ||
             !to.IsFinite())
+            return false;
+
+        if (surfaceFloor is { HasDiveZones: true } floor &&
+            !IsAboveDiveSurfaceSegment(from, to, floor))
             return false;
 
         if (avoidance is { IsActive: true } avoid &&
@@ -638,6 +673,30 @@ public sealed class FlightSpatialQuery : IFlightSpatialQuery
                     vz >> FlightVolume.BLOCK_SHIFT != g1Z)
                     break;
             }
+        }
+
+        return true;
+    }
+
+    private static bool IsAboveDiveSurfaceSegment
+    (
+        Vector3       from,
+        Vector3       to,
+        DiveLayerData floor
+    )
+    {
+        if (floor.IsAtOrBelowDiveSurface(from) ||
+            floor.IsAtOrBelowDiveSurface(to))
+            return false;
+
+        var step  = MathF.Max(0.5f, floor.CellSize);
+        var dist  = Vector3.Distance(from, to);
+        var count = Math.Max(1, (int)MathF.Ceiling(dist / step));
+
+        for (var i = 1; i < count; ++i)
+        {
+            if (floor.IsAtOrBelowDiveSurface(Vector3.Lerp(from, to, i / (float)count)))
+                return false;
         }
 
         return true;

@@ -1,4 +1,6 @@
 using System.Numerics;
+using DotRecast.Detour;
+using Navex.Core.Build.Ground.Enums;
 using Navex.Core.Data;
 using Navex.Core.Data.Flight;
 using Navex.Core.Data.Ground;
@@ -49,7 +51,22 @@ public sealed class HybridPlanner
 
     private static readonly Vector3 OpenProbeHalfExtents = new(2.5f, 1.5f, 2.5f);
 
-    private static readonly Vector3 LandApproachFallbackHalfExtents = new(8f, 1.0f, 8f);
+    private static readonly DtQueryDefaultFilter DryGroundFilter = new
+    (
+        (int)NavmeshPolyFlags.Ground,
+        (int)NavmeshPolyFlags.Unreachable,
+        []
+    );
+
+    private static readonly float[] LandingSearchRadii = [1.5f, 3.0f, 4.5f, 6.0f, 7.5f];
+
+    private const int LANDING_SEARCH_ANGLE_STEPS = 12;
+
+    private const int LANDING_SEARCH_MAX_POLYS = 128;
+
+    private const float LANDING_SEARCH_MAX_RADIUS = 8.0f;
+
+    private const float LANDING_SEARCH_MAX_DY = 3.5f;
 
     private readonly record struct SurfaceCrossing
     (
@@ -136,7 +153,10 @@ public sealed class HybridPlanner
         bool? takeoffOverride = request.StartInFlight == true ?
                                     false :
                                     null;
-        var flightPath = TryPlanFlightWithTransitions(ground, flight, links, request, takeoffOverride, true, cancel);
+        var surfaceFloor = ground.DiveLayer.HasDiveZones ?
+                               ground.DiveLayer :
+                               null;
+        var flightPath = TryPlanFlightWithTransitions(ground, flight, links, request, takeoffOverride, true, surfaceFloor, cancel);
 
         if (flightPath.Succeeded ||
             !request.AllowGroundFallback)
@@ -211,8 +231,8 @@ public sealed class HybridPlanner
                 DestinationTolerance = 1.0f
             };
             surfacePath = ground != null ?
-                              TryPlanFlightWithTransitions(ground, flight, links, surfaceRequest, request.StartInFlight == true ? false : null, false, cancel) :
-                              flightPlanner.Plan(flight, ToFlightRequest(surfaceRequest), cancel);
+                              TryPlanFlightWithTransitions(ground, flight, links, surfaceRequest, request.StartInFlight == true ? false : null, false, diveLayer.HasDiveZones ? diveLayer : null, cancel) :
+                              flightPlanner.Plan(flight, ToFlightRequest(surfaceRequest, diveLayer.HasDiveZones ? diveLayer : null), cancel);
         }
         else if (ground != null)
         {
@@ -287,8 +307,8 @@ public sealed class HybridPlanner
                 Start = surfaceStart
             };
             surfacePath = ground != null ?
-                              TryPlanFlightWithTransitions(ground, flight, links, surfaceRequest, false, true, cancel) :
-                              flightPlanner.Plan(flight, ToFlightRequest(surfaceRequest), cancel);
+                              TryPlanFlightWithTransitions(ground, flight, links, surfaceRequest, false, true, diveLayer.HasDiveZones ? diveLayer : null, cancel) :
+                              flightPlanner.Plan(flight, ToFlightRequest(surfaceRequest, diveLayer.HasDiveZones ? diveLayer : null), cancel);
         }
         else if (ground != null)
         {
@@ -323,7 +343,7 @@ public sealed class HybridPlanner
         result = null!;
 
         var directPath = ground != null ?
-                             TryPlanFlightWithTransitions(ground, flight, links, request, request.StartInFlight == true ? false : null, true, cancel) :
+                             TryPlanFlightWithTransitions(ground, flight, links, request, request.StartInFlight == true ? false : null, true, null, cancel) :
                              flightPlanner.Plan(flight, ToFlightRequest(request), cancel);
 
         if (!directPath.Succeeded)
@@ -345,14 +365,17 @@ public sealed class HybridPlanner
 
         var approachTarget  = crossing.EntryPoint + new Vector3(0f, DIVE_ENTRY_CLEARANCE_Y, 0f);
         var underwaterStart = ResolveUnderwaterTransitionPoint(flight, crossing.ExitPoint);
+        var surfaceFloor = diveLayer.HasDiveZones ?
+                               diveLayer :
+                               null;
         var surfaceRequest = request with
         {
             Destination = approachTarget,
             DestinationTolerance = 1.0f
         };
         var surfacePath = ground != null ?
-                              TryPlanFlightWithTransitions(ground, flight, links, surfaceRequest, request.StartInFlight == true ? false : null, false, cancel) :
-                              flightPlanner.Plan(flight, ToFlightRequest(surfaceRequest), cancel);
+                              TryPlanFlightWithTransitions(ground, flight, links, surfaceRequest, request.StartInFlight == true ? false : null, false, surfaceFloor, cancel) :
+                              flightPlanner.Plan(flight, ToFlightRequest(surfaceRequest, surfaceFloor), cancel);
 
         if (!surfacePath.Succeeded)
             return false;
@@ -390,7 +413,7 @@ public sealed class HybridPlanner
                                     false :
                                     null;
         var directPath = ground != null ?
-                             TryPlanFlightWithTransitions(ground, flight, links, request, takeoffOverride, true, cancel) :
+                             TryPlanFlightWithTransitions(ground, flight, links, request, takeoffOverride, true, null, cancel) :
                              flightPlanner.Plan(flight, ToFlightRequest(request), cancel);
 
         if (!directPath.Succeeded)
@@ -422,13 +445,16 @@ public sealed class HybridPlanner
             return false;
 
         var surfaceStart = crossing.EntryPoint + new Vector3(0f, 0.5f, 0f);
+        var surfaceFloor = diveLayer.HasDiveZones ?
+                               diveLayer :
+                               null;
         var surfaceRequest = request with
         {
             Start = surfaceStart
         };
         var surfacePath = ground != null ?
-                              TryPlanFlightWithTransitions(ground, flight, links, surfaceRequest, false, true, cancel) :
-                              flightPlanner.Plan(flight, ToFlightRequest(surfaceRequest), cancel);
+                              TryPlanFlightWithTransitions(ground, flight, links, surfaceRequest, false, true, surfaceFloor, cancel) :
+                              flightPlanner.Plan(flight, ToFlightRequest(surfaceRequest, surfaceFloor), cancel);
 
         if (!surfacePath.Succeeded)
             return false;
@@ -705,6 +731,7 @@ public sealed class HybridPlanner
         HybridQueryRequest request,
         bool?              needTakeoffOverride,
         bool               allowLand,
+        DiveLayerData?     surfaceFloor,
         CancellationToken  cancel
     )
     {
@@ -720,7 +747,7 @@ public sealed class HybridPlanner
 
         if (needTakeoff)
         {
-            if (FindCeilingAwareAirPoint(flight, request.Start, TAKEOFF_CLEARANCE_Y) is { } openTakeoff)
+            if (FindCeilingAwareAirPoint(flight, request.Start, TAKEOFF_CLEARANCE_Y, surfaceFloor) is { } openTakeoff)
                 airStart = openTakeoff;
             else
                 needTakeoff = false;
@@ -728,10 +755,9 @@ public sealed class HybridPlanner
 
         if (needLand)
         {
-            if (FindCeilingAwareAirPoint(flight, landTarget, LAND_APPROACH_Y) is { } openApproach)
+            if (FindCeilingAwareAirPoint(flight, landTarget, LAND_APPROACH_Y, surfaceFloor) is { } openApproach)
                 airEnd = openApproach;
-            else if (flightQuery.FindNearestOpenPoint(flight, landTarget + new Vector3(0f, 1.5f, 0f), LandApproachFallbackHalfExtents) is { } fallbackApproach &&
-                     fallbackApproach.Y <= landTarget.Y + LAND_APPROACH_Y + 0.5f)
+            else if (TryFindDryGroundLandingApproach(ground, flight, landTarget, request.Start, surfaceFloor, out var fallbackApproach))
                 airEnd = fallbackApproach;
             else
                 return NavigationPath.Failed(NavigationMode.Flight, request.Destination, request.DestinationTolerance);
@@ -745,7 +771,7 @@ public sealed class HybridPlanner
         var airResult = flightPlanner.Plan
         (
             flight,
-            new(airStart, airEnd, airTolerance, request.Avoidance),
+            new(airStart, airEnd, airTolerance, request.Avoidance, surfaceFloor),
             cancel
         );
 
@@ -774,7 +800,7 @@ public sealed class HybridPlanner
                 combinedSteps.Add(new(NavigationActionKind.Land, finalDestination, landTarget, request.DestinationTolerance));
                 finalDestination = landTarget;
             }
-            else if (groundQuery.FindNearestPoint(ground, finalDestination, new(2.0f, 8.0f, 2.0f)) is { } touchPt)
+            else if (TryFindNearestDryGroundPoint(ground, finalDestination, new(2.0f, 8.0f, 2.0f), out var touchPt, out _))
             {
                 var walkTail = groundPlanner.Plan
                 (
@@ -792,12 +818,20 @@ public sealed class HybridPlanner
                 }
                 else
                 {
+                    if (surfaceFloor != null &&
+                        surfaceFloor.IsAtOrBelowDiveSurface(finalDestination with { Y = landTarget.Y }))
+                        return NavigationPath.Failed(NavigationMode.Flight, request.Destination, request.DestinationTolerance);
+
                     combinedSteps.Add(new(NavigationActionKind.Land, finalDestination, landTarget, request.DestinationTolerance));
                     finalDestination = landTarget;
                 }
             }
             else
             {
+                if (surfaceFloor != null &&
+                    surfaceFloor.IsAtOrBelowDiveSurface(finalDestination with { Y = landTarget.Y }))
+                    return NavigationPath.Failed(NavigationMode.Flight, request.Destination, request.DestinationTolerance);
+
                 combinedSteps.Add(new(NavigationActionKind.Land, finalDestination, landTarget, request.DestinationTolerance));
                 finalDestination = landTarget;
             }
@@ -814,6 +848,166 @@ public sealed class HybridPlanner
         );
     }
 
+    private static bool TryFindNearestDryGroundPoint
+    (
+        GroundNavData ground,
+        Vector3       point,
+        Vector3       halfExtents,
+        out Vector3   nearest,
+        out long      polyRef
+    )
+    {
+        var query = new DtNavMeshQuery(ground.Mesh);
+        return TryFindNearestDryGroundPoint(query, point, halfExtents, out nearest, out polyRef);
+    }
+
+    private static bool TryFindNearestDryGroundPoint
+    (
+        DtNavMeshQuery query,
+        Vector3        point,
+        Vector3        halfExtents,
+        out Vector3    nearest,
+        out long       polyRef
+    )
+    {
+        var status = query.FindNearestPoly
+        (
+            point.ToRecast(),
+            halfExtents.ToRecast(),
+            DryGroundFilter,
+            out polyRef,
+            out var nearestPt,
+            out _
+        );
+
+        if (status.Failed() ||
+            polyRef == 0)
+        {
+            nearest = default;
+            polyRef = 0;
+            return false;
+        }
+
+        if (query.GetPolyHeight(polyRef, nearestPt, out var exactY).Succeeded())
+            nearestPt.Y = exactY;
+
+        nearest = nearestPt.ToSystem();
+        return true;
+    }
+
+    private bool TryFindDryGroundLandingApproach
+    (
+        GroundNavData  ground,
+        FlightNavData  flight,
+        Vector3        landTarget,
+        Vector3        start,
+        DiveLayerData? surfaceFloor,
+        out Vector3    approachAir
+    )
+    {
+        approachAir = default;
+
+        var query      = new DtNavMeshQuery(ground.Mesh);
+        var targetComp = 0;
+        var hasTargetComp = TryFindNearestDryGroundPoint(query, landTarget, new(2f, 3f, 2f), out _, out var targetPolyRef) &&
+                            ground.Connectivity.TryGetComponent(targetPolyRef, out targetComp, out _, out _);
+
+        var bestScore    = float.PositiveInfinity;
+        var bestApproach = Vector3.Zero;
+        var found        = false;
+
+        void ConsiderCandidate
+        (
+            Vector3 candidate,
+            long    polyRef
+        )
+        {
+            if (MathF.Abs(candidate.Y - landTarget.Y) > LANDING_SEARCH_MAX_DY)
+                return;
+
+            var dx      = candidate.X - landTarget.X;
+            var dz      = candidate.Z - landTarget.Z;
+            var distSq  = (dx * dx)   + (dz * dz);
+
+            if (distSq > (LANDING_SEARCH_MAX_RADIUS + 0.5f) * (LANDING_SEARCH_MAX_RADIUS + 0.5f))
+                return;
+
+            if (ground.DiveLayer.IsUnderwater(candidate) ||
+                (surfaceFloor != null && surfaceFloor.IsAtOrBelowDiveSurface(candidate)))
+                return;
+
+            if (hasTargetComp &&
+                (!ground.Connectivity.TryGetComponent(polyRef, out var candComp, out _, out _) ||
+                 candComp != targetComp))
+                return;
+
+            if (FindCeilingAwareAirPoint(flight, candidate, LAND_APPROACH_Y, surfaceFloor) is not { } airPt ||
+                airPt.Y > candidate.Y + LAND_APPROACH_Y + 0.5f)
+                return;
+
+            var sdx       = candidate.X - start.X;
+            var sdz       = candidate.Z - start.Z;
+            var score     = MathF.Sqrt(distSq) + (0.05f * MathF.Sqrt((sdx * sdx) + (sdz * sdz)));
+
+            if (score >= bestScore)
+                return;
+
+            bestScore    = score;
+            bestApproach = airPt;
+            found        = true;
+        }
+
+        var sampleExtents = new Vector3(0.8f, LANDING_SEARCH_MAX_DY, 0.8f);
+
+        foreach (var radius in LandingSearchRadii)
+        {
+            for (var i = 0; i < LANDING_SEARCH_ANGLE_STEPS; ++i)
+            {
+                var angle = i * (MathF.Tau / LANDING_SEARCH_ANGLE_STEPS);
+                var probe = new Vector3
+                (
+                    landTarget.X + (MathF.Cos(angle) * radius),
+                    landTarget.Y,
+                    landTarget.Z + (MathF.Sin(angle) * radius)
+                );
+
+                if (TryFindNearestDryGroundPoint(query, probe, sampleExtents, out var candidate, out var polyRef))
+                    ConsiderCandidate(candidate, polyRef);
+            }
+        }
+
+        var polyBuffer = new long[LANDING_SEARCH_MAX_POLYS];
+        var centerRc   = landTarget.ToRecast();
+        var status = query.QueryPolygons
+        (
+            centerRc,
+            new(LANDING_SEARCH_MAX_RADIUS, LANDING_SEARCH_MAX_DY, LANDING_SEARCH_MAX_RADIUS),
+            DryGroundFilter,
+            polyBuffer,
+            out var polyCount,
+            polyBuffer.Length
+        );
+
+        if (status.Succeeded())
+        {
+            for (var i = 0; i < polyCount; ++i)
+            {
+                var polyRef = polyBuffer[i];
+
+                if (query.ClosestPointOnPoly(polyRef, centerRc, out var closest, out _).Failed())
+                    continue;
+
+                if (query.GetPolyHeight(polyRef, closest, out var exactY).Succeeded())
+                    closest.Y = exactY;
+
+                ConsiderCandidate(closest.ToSystem(), polyRef);
+            }
+        }
+
+        approachAir = bestApproach;
+        return found;
+    }
+
     private bool TryResolveLandingPoint
     (
         GroundNavData ground,
@@ -825,7 +1019,7 @@ public sealed class HybridPlanner
     {
         landTarget = destination;
 
-        if (groundQuery.FindNearestPoint(ground, destination, new(0.35f, LAND_GROUND_SEARCH_Y, 0.35f)) is { } directGround)
+        if (TryFindNearestDryGroundPoint(ground, destination, new(0.35f, LAND_GROUND_SEARCH_Y, 0.35f), out var directGround, out _))
         {
             var dx = destination.X - directGround.X;
             var dz = destination.Z - directGround.Z;
@@ -835,11 +1029,16 @@ public sealed class HybridPlanner
                 dy                    >= -LAND_BELOW_GROUND_MARGIN &&
                 dy                    <= LAND_ABOVE_GROUND_MARGIN)
             {
-                landTarget = destination with
+                var candidate = destination with
                 {
                     Y = directGround.Y
                 };
-                return true;
+
+                if (!ground.DiveLayer.IsUnderwater(candidate))
+                {
+                    landTarget = candidate;
+                    return true;
+                }
             }
         }
 
@@ -847,7 +1046,7 @@ public sealed class HybridPlanner
         {
             var snapRadius = Math.Clamp(MathF.Max(LAND_OFFMESH_SNAP_MIN_XZ, tolerance), LAND_OFFMESH_SNAP_MIN_XZ, LAND_OFFMESH_SNAP_MAX_XZ);
 
-            if (groundQuery.FindNearestPoint(ground, destination, new(snapRadius, LAND_GROUND_SEARCH_Y, snapRadius)) is { } nearbyGround)
+            if (TryFindNearestDryGroundPoint(ground, destination, new(snapRadius, LAND_GROUND_SEARCH_Y, snapRadius), out var nearbyGround, out _))
             {
                 var dx = destination.X - nearbyGround.X;
                 var dz = destination.Z - nearbyGround.Z;
@@ -855,7 +1054,8 @@ public sealed class HybridPlanner
 
                 if ((dx * dx) + (dz * dz) <= snapRadius * snapRadius &&
                     dy                    >= -LAND_BELOW_GROUND_MARGIN &&
-                    dy                    <= LAND_ABOVE_GROUND_MARGIN)
+                    dy                    <= LAND_ABOVE_GROUND_MARGIN  &&
+                    !ground.DiveLayer.IsUnderwater(nearbyGround))
                 {
                     landTarget = nearbyGround;
                     return true;
@@ -888,9 +1088,10 @@ public sealed class HybridPlanner
 
     private Vector3? FindCeilingAwareAirPoint
     (
-        FlightNavData flight,
-        Vector3       groundPoint,
-        float         desiredClearanceY
+        FlightNavData  flight,
+        Vector3        groundPoint,
+        float          desiredClearanceY,
+        DiveLayerData? surfaceFloor
     )
     {
         var volume    = flight.Volume;
@@ -904,8 +1105,12 @@ public sealed class HybridPlanner
 
             if (!volume.IsSolidWorld(candidate))
             {
-                bestPoint = candidate;
-                foundOpen = true;
+                if (surfaceFloor == null ||
+                    !surfaceFloor.IsAtOrBelowDiveSurface(candidate))
+                {
+                    bestPoint = candidate;
+                    foundOpen = true;
+                }
             }
             else if (foundOpen)
                 break;
@@ -915,7 +1120,7 @@ public sealed class HybridPlanner
             return bestPoint;
 
         var fallbackProbe = groundPoint + new Vector3(0f, MathF.Min(1.5f, desiredClearanceY), 0f);
-        var fallbackPoint = flightQuery.FindNearestOpenPoint(flight, fallbackProbe, OpenProbeHalfExtents);
+        var fallbackPoint = FlightSpatialQuery.FindNearestOpenPoint(volume, fallbackProbe, OpenProbeHalfExtents, default, surfaceFloor);
 
         if (fallbackPoint is not { } validFallback ||
             validFallback.Y < groundPoint.Y        ||
@@ -940,13 +1145,15 @@ public sealed class HybridPlanner
 
     private static FlightQueryRequest ToFlightRequest
     (
-        HybridQueryRequest request
+        HybridQueryRequest request,
+        DiveLayerData?     surfaceFloor = null
     ) =>
         new
         (
             request.Start,
             request.Destination,
             request.DestinationTolerance,
-            request.Avoidance
+            request.Avoidance,
+            surfaceFloor
         );
 }

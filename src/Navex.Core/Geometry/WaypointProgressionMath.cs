@@ -1,4 +1,5 @@
 using System.Numerics;
+using Navex.Core.Plan;
 
 namespace Navex.Core.Geometry;
 
@@ -106,6 +107,112 @@ public static class WaypointProgressionMath
 
         var dir = Vector3.Normalize(segDir);
         return Vector3.Dot(flatCurr - flatEnd, dir) >= -leadDistance;
+    }
+
+    public static bool TryResolveAirborneJumpTarget
+    (
+        IReadOnlyList<NavigationStep> steps,
+        int                           activeStepIndex,
+        Vector3                       currentPosition,
+        out Vector3                   target,
+        float                         leadDistance = 0.25f
+    )
+    {
+        target = default;
+
+        if (activeStepIndex < 0 || activeStepIndex >= steps.Count)
+            return false;
+
+        var      maxIndex  = Math.Min(steps.Count - 1, activeStepIndex + 3);
+        var      lastIdx   = -1;
+        Vector3? lastDirXZ = null;
+
+        for (var i = activeStepIndex; i <= maxIndex; ++i)
+        {
+            var candidate = steps[i];
+
+            if (i > activeStepIndex &&
+                candidate.Action is not (NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Jump or NavigationActionKind.Land))
+                return false;
+
+            lastIdx = i;
+
+            var  segDirXZ = (candidate.End - candidate.Start) with { Y = 0f };
+            bool passed;
+
+            if (segDirXZ.LengthSquared() > 0.01f)
+            {
+                var dir = Vector3.Normalize(segDirXZ);
+                lastDirXZ = dir;
+                passed    = Vector3.Dot((currentPosition - candidate.End) with { Y = 0f }, dir) >= -leadDistance;
+            }
+            else if (lastDirXZ is { } prevDir)
+            {
+                passed = Vector3.Dot((currentPosition - candidate.End) with { Y = 0f }, prevDir) >= -leadDistance;
+            }
+            else
+            {
+                passed = false;
+            }
+
+            if (!passed)
+            {
+                target = candidate.End;
+                return true;
+            }
+
+            if (i == steps.Count - 1)
+                return false;
+        }
+
+        if (lastIdx >= 0 && lastIdx < steps.Count - 1)
+        {
+            var next = steps[lastIdx + 1];
+
+            if (next.Action is NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Jump or NavigationActionKind.Land)
+            {
+                target = next.End;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static bool IsProgressingAlongGroundSegment
+    (
+        Vector3 currentPosition,
+        Vector3 stepStart,
+        Vector3 stepEnd,
+        float   maxLateralError = 1.6f,
+        float   maxDyBelow      = 0.35f,
+        float   maxDyAbove      = 1.0f
+    )
+    {
+        var flatStart = stepStart with { Y = 0f };
+        var flatEnd   = stepEnd with { Y = 0f };
+        var flatCurr  = currentPosition with { Y = 0f };
+        var flatSeg   = flatEnd - flatStart;
+        var segLenSq  = flatSeg.LengthSquared();
+
+        if (segLenSq <= 0.01f)
+            return false;
+
+        var rawT = Vector3.Dot(flatCurr - flatStart, flatSeg) / segLenSq;
+
+        if (rawT <= 0f)
+            return false;
+
+        var t            = Math.Clamp(rawT, 0f, 1f);
+        var closestXZ    = flatStart + (flatSeg * t);
+        var lateralError = Vector3.Distance(flatCurr, closestXZ);
+
+        if (lateralError > maxLateralError)
+            return false;
+
+        var expectedY = stepStart.Y + ((stepEnd.Y - stepStart.Y) * t);
+        return currentPosition.Y >= expectedY - maxDyBelow &&
+               currentPosition.Y <= expectedY + maxDyAbove;
     }
 
     private static int ConsumeTraverseWaypoints

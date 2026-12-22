@@ -10,11 +10,16 @@ namespace Navex.Core.Build.Ground;
 
 internal static class GroundRasterizer
 {
+    internal const int STEEP_WALL_AREA = 60;
+
+    internal const int GROUND_WITH_WALL_AREA = 61;
+
+    internal const int WALL_ABOVE_GROUND_AREA = 62;
+
     public readonly record struct TileJob
     (
         MeshPart     Part,
         MeshInstance Instance,
-        MeshType     MeshType,
         AABB         WorldBounds,
         Vector3[]?   PretransformedVertices = null,
         bool         HasWalkableCandidate   = true
@@ -77,7 +82,6 @@ internal static class GroundRasterizer
             var hasMaterialMask = job.Instance.MaterialMask != 0;
             var forceClear      = job.Instance.ForceClearPrimFlags;
             var forceSet        = job.Instance.ForceSetPrimFlags;
-            var blockUnlandable = job.MeshType == MeshType.Terrain;
 
             foreach (ref readonly var prim in primitives)
             {
@@ -124,7 +128,7 @@ internal static class GroundRasterizer
                 if (lenSq <= 0f)
                     continue;
 
-                var areaId = ResolveAreaId(flags, blockUnlandable, crossY, lenSq, walkableNormalThresholdSq);
+                var areaId = ResolveAreaId(flags, crossY, lenSq, walkableNormalThresholdSq);
                 RasterizeTriangle
                 (
                     v1,
@@ -154,7 +158,6 @@ internal static class GroundRasterizer
     private static int ResolveAreaId
     (
         PrimitiveFlags flags,
-        bool           blockUnlandable,
         float          crossY,
         float          lenSq,
         float          walkableNormalThresholdSq
@@ -173,14 +176,33 @@ internal static class GroundRasterizer
         if (flags.HasFlag(PrimitiveFlags.ForceWalkable))
             return (int)NavmeshArea.Ground;
 
-        if (blockUnlandable && flags.HasFlag(PrimitiveFlags.Unlandable))
-            return RcRecast.RC_NULL_AREA;
+        if (crossY * crossY < walkableNormalThresholdSq * lenSq)
+            return STEEP_WALL_AREA;
 
-        if (crossY          <= 0f ||
-            crossY * crossY < walkableNormalThresholdSq * lenSq)
+        if (crossY <= 0f)
             return RcRecast.RC_NULL_AREA;
 
         return (int)NavmeshArea.Ground;
+    }
+
+    public static void ClearStandaloneSteepWalls
+    (
+        RcHeightfield heightfield
+    )
+    {
+        var spans = heightfield.spans;
+        var pool  = heightfield.spanPool;
+
+        for (var i = 0; i < spans.Length; ++i)
+        {
+            for (var spanIndex = spans[i]; spanIndex != 0; spanIndex = pool.Span(spanIndex).next)
+            {
+                ref var span = ref pool.Span(spanIndex);
+
+                if (span.area == STEEP_WALL_AREA)
+                    span.area = RcRecast.RC_NULL_AREA;
+            }
+        }
     }
 
     public static AABB TransformBounds
@@ -877,6 +899,9 @@ internal static class GroundRasterizer
         int           minSpanGap
     )
     {
+        if (areaId == STEEP_WALL_AREA && max - min < 2)
+            areaId = RcRecast.RC_NULL_AREA;
+
         ref var head     = ref heightfield.spans[x + (z * heightfield.width)];
         var     pool     = heightfield.spanPool;
         var     current  = head;
@@ -947,6 +972,39 @@ internal static class GroundRasterizer
         if (diff < -walkableClimbVoxels)
             return areaB;
 
+        var hasGround = areaA is (int)NavmeshArea.Ground or GROUND_WITH_WALL_AREA or WALL_ABOVE_GROUND_AREA ||
+                        areaB is (int)NavmeshArea.Ground or GROUND_WITH_WALL_AREA or WALL_ABOVE_GROUND_AREA;
+        var hasWall   = areaA is STEEP_WALL_AREA or GROUND_WITH_WALL_AREA or WALL_ABOVE_GROUND_AREA ||
+                        areaB is STEEP_WALL_AREA or GROUND_WITH_WALL_AREA or WALL_ABOVE_GROUND_AREA;
+
+        if (hasGround && hasWall)
+        {
+            if (maxA == maxB)
+            {
+                return areaA is (int)NavmeshArea.Ground or GROUND_WITH_WALL_AREA ||
+                       areaB is (int)NavmeshArea.Ground or GROUND_WITH_WALL_AREA ?
+                           GROUND_WITH_WALL_AREA :
+                           WALL_ABOVE_GROUND_AREA;
+            }
+
+            var hiArea = maxA > maxB ? areaA : areaB;
+            var loArea = maxA > maxB ? areaB : areaA;
+
+            if (hiArea is STEEP_WALL_AREA or WALL_ABOVE_GROUND_AREA)
+                return WALL_ABOVE_GROUND_AREA;
+
+            if (hiArea is (int)NavmeshArea.Ground or GROUND_WITH_WALL_AREA)
+                return GROUND_WITH_WALL_AREA;
+
+            return loArea == WALL_ABOVE_GROUND_AREA ?
+                       WALL_ABOVE_GROUND_AREA :
+                       GROUND_WITH_WALL_AREA;
+        }
+
+        if ((areaA == STEEP_WALL_AREA && areaB == RcRecast.RC_NULL_AREA) ||
+            (areaB == STEEP_WALL_AREA && areaA == RcRecast.RC_NULL_AREA))
+            return STEEP_WALL_AREA;
+
         var priorityA = GetAreaMergePriority(areaA);
         var priorityB = GetAreaMergePriority(areaB);
 
@@ -962,9 +1020,9 @@ internal static class GroundRasterizer
     ) =>
         areaId switch
         {
-            (int)NavmeshArea.Ground => 2,
-            (int)NavmeshArea.Water  => 1,
-            RcRecast.RC_NULL_AREA   => 0,
-            _                       => 1
+            (int)NavmeshArea.Ground or GROUND_WITH_WALL_AREA or WALL_ABOVE_GROUND_AREA => 2,
+            (int)NavmeshArea.Water                                                     => 1,
+            RcRecast.RC_NULL_AREA or STEEP_WALL_AREA                                   => 0,
+            _                                                                          => 1
         };
 }

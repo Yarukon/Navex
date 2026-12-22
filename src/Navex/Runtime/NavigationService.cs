@@ -358,9 +358,23 @@ public sealed class NavigationService : IDisposable
         RunQueryAsync
         (
             (data, token) =>
-                data.Flight is { } flight ?
-                    flightPlanner.Plan(flight, request, token) :
-                    throw new InvalidOperationException("飞行导航数据尚未就绪"),
+            {
+                if (data.Flight is not { } flight)
+                    throw new InvalidOperationException("飞行导航数据尚未就绪");
+
+                var resolvedRequest = request;
+
+                if (resolvedRequest.SurfaceFloor == null                             &&
+                    data.Ground?.DiveLayer is { HasDiveZones: true } diveLayer       &&
+                    !diveLayer.IsAtOrBelowDiveSurface(resolvedRequest.Start)         &&
+                    !diveLayer.IsAtOrBelowDiveSurface(resolvedRequest.Destination))
+                    resolvedRequest = resolvedRequest with
+                    {
+                        SurfaceFloor = diveLayer
+                    };
+
+                return flightPlanner.Plan(flight, resolvedRequest, token);
+            },
             cancel
         );
 

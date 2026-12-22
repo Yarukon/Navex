@@ -36,7 +36,13 @@ internal static class DropDownLinkGenerator
 
     private const float MAX_LIP_WALKOUT_DIST = 1.25f;
 
-    private const float GROUND_TOLERANCE = 0.30f;
+    private const float GROUND_TOLERANCE = 0.10f;
+
+    private const float MAX_LIP_STEP_UP = 0.20f;
+
+    private const float MAX_LIP_TOTAL_RISE = 0.25f;
+
+    private const float MAX_UNWALKABLE_LIP_STEP_UP = 0.10f;
 
     private const float CLUSTER_SCALE = 1.5f;
 
@@ -51,17 +57,21 @@ internal static class DropDownLinkGenerator
         if (chf.spanCount == 0)
             return results;
 
-        var cs                    = chf.cs;
-        var ch                    = chf.ch;
-        var border                = chf.borderSize;
-        var walkableClimbVoxels   = (int)MathF.Floor(WorldCharacterPhysics.MAX_CLIMB_HEIGHT / ch);
-        var minDropVoxels         = (int)MathF.Ceiling(DROP_DOWN_MIN_HEIGHT                 / ch);
-        var maxDropVoxels         = (int)MathF.Floor(DROP_DOWN_MAX_HEIGHT                   / ch);
-        var clearanceVoxels       = (int)MathF.Ceiling(WorldCharacterPhysics.CHARACTER_HEIGHT / ch);
-        var groundToleranceVoxels = (int)MathF.Ceiling(GROUND_TOLERANCE                     / ch);
-        var maxLipSteps           = Math.Clamp((int)MathF.Ceiling(MAX_LIP_WALKOUT_DIST / cs), 1, 6);
-        var maxFallTime           = MathF.Sqrt((2f * DROP_DOWN_MAX_HEIGHT) / WorldCharacterPhysics.GRAVITY);
-        var maxAirSteps           = Math.Max(2, (int)MathF.Ceiling((MAX_HORIZONTAL_SPEED * maxFallTime) / cs));
+        var cs                         = chf.cs;
+        var ch                         = chf.ch;
+        var border                     = chf.borderSize;
+        var walkableClimbVoxels        = (int)MathF.Floor(WorldCharacterPhysics.MAX_CLIMB_HEIGHT / ch);
+        var minDropVoxels              = (int)MathF.Ceiling(DROP_DOWN_MIN_HEIGHT                 / ch);
+        var maxDropVoxels              = (int)MathF.Floor(DROP_DOWN_MAX_HEIGHT                   / ch);
+        var clearanceVoxels            = (int)MathF.Ceiling(WorldCharacterPhysics.CHARACTER_HEIGHT / ch);
+        var groundToleranceVoxels      = (int)MathF.Ceiling(GROUND_TOLERANCE                     / ch);
+        var maxLipStepUpVoxels         = Math.Max(1, (int)MathF.Floor(MAX_LIP_STEP_UP            / ch));
+        var maxLipTotalRiseVoxels      = Math.Max(maxLipStepUpVoxels, (int)MathF.Floor(MAX_LIP_TOTAL_RISE / ch));
+        var maxUnwalkableLipStepUpVoxels = Math.Max(1, (int)MathF.Floor(MAX_UNWALKABLE_LIP_STEP_UP / ch));
+        var bodyRadiusVoxels           = Math.Max(1, (int)MathF.Floor(WorldCharacterPhysics.COLLISION_SPHERE_RADIUS / cs));
+        var maxLipSteps                = Math.Clamp((int)MathF.Ceiling(MAX_LIP_WALKOUT_DIST / cs), 1, 6);
+        var maxFallTime                = MathF.Sqrt((2f * DROP_DOWN_MAX_HEIGHT) / WorldCharacterPhysics.GRAVITY);
+        var maxAirSteps                = Math.Max(2, (int)MathF.Ceiling((MAX_HORIZONTAL_SPEED * maxFallTime) / cs));
 
         if (maxDropVoxels < minDropVoxels)
             return results;
@@ -107,6 +117,9 @@ internal static class DropDownLinkGenerator
                             dz,
                             maxLipSteps,
                             walkableClimbVoxels,
+                            maxLipStepUpVoxels,
+                            maxLipTotalRiseVoxels,
+                            maxUnwalkableLipStepUpVoxels,
                             clearanceVoxels,
                             out var lipStep,
                             out var lipY,
@@ -130,6 +143,8 @@ internal static class DropDownLinkGenerator
                             maxDropVoxels,
                             clearanceVoxels,
                             groundToleranceVoxels,
+                            bodyRadiusVoxels,
+                            maxLipStepUpVoxels,
                             out var landX,
                             out var landZ,
                             out var landY
@@ -182,6 +197,9 @@ internal static class DropDownLinkGenerator
         int                  dz,
         int                  maxLipSteps,
         int                  walkableClimbVoxels,
+        int                  maxLipStepUpVoxels,
+        int                  maxLipTotalRiseVoxels,
+        int                  maxUnwalkableLipStepUpVoxels,
         int                  clearanceVoxels,
         out int              lipStep,
         out int              lipY,
@@ -195,6 +213,8 @@ internal static class DropDownLinkGenerator
         var border = chf.borderSize;
         var maxX   = chf.width  - border;
         var maxZ   = chf.height - border;
+        var px     = -dz;
+        var pz     = dx;
 
         for (var step = 1; step <= maxLipSteps; ++step)
         {
@@ -205,11 +225,17 @@ internal static class DropDownLinkGenerator
                 cz < border || cz >= maxZ)
                 return false;
 
-            if (TryFindTraversableFloor(shf, cx, cz, lipY, walkableClimbVoxels, clearanceVoxels, out var nextFloor))
+            var maxFloorY           = Math.Min(lipY + maxLipStepUpVoxels, startY + maxLipTotalRiseVoxels);
+            var maxUnwalkableFloorY = Math.Min(lipY + maxUnwalkableLipStepUpVoxels, maxFloorY);
+
+            if (TryFindTraversableFloor(shf, cx, cz, lipY, maxFloorY, maxUnwalkableFloorY, clearanceVoxels, out var nextFloor))
             {
                 if (nextFloor >= lipY - walkableClimbVoxels)
                 {
                     if (HasWalkableCompactSpanNear(chf, cx, cz, nextFloor, walkableClimbVoxels))
+                        return false;
+
+                    if (!HasLateralOpenVerticalGap(shf, cx, cz, px, pz, nextFloor + maxLipStepUpVoxels, nextFloor + clearanceVoxels))
                         return false;
 
                     lipY    = nextFloor;
@@ -219,6 +245,9 @@ internal static class DropDownLinkGenerator
             }
 
             if (!HasOpenVerticalGap(shf, cx, cz, lipY, lipY + clearanceVoxels))
+                return false;
+
+            if (!HasLateralOpenVerticalGap(shf, cx, cz, px, pz, lipY + maxLipStepUpVoxels, lipY + clearanceVoxels))
                 return false;
 
             dropEdgeStep = step;
@@ -234,23 +263,30 @@ internal static class DropDownLinkGenerator
         int           cx,
         int           cz,
         int           currentY,
-        int           walkableClimbVoxels,
+        int           maxFloorY,
+        int           maxUnwalkableFloorY,
         int           clearanceVoxels,
         out int       floorY
     )
     {
         floorY = 0;
-        var found    = false;
-        var spanIdx  = shf.spans[cx + (cz * shf.width)];
-        var pool     = shf.spanPool;
-        var maxFloor = currentY + walkableClimbVoxels;
+        var found   = false;
+        var spanIdx = shf.spans[cx + (cz * shf.width)];
+        var pool    = shf.spanPool;
 
         while (spanIdx != 0)
         {
             ref var span = ref pool.Span(spanIdx);
 
-            if (span.smax > maxFloor)
+            if (span.smax > maxFloorY)
                 break;
+
+            if (span.area == RcRecast.RC_NULL_AREA &&
+                span.smax > maxUnwalkableFloorY)
+            {
+                spanIdx = span.next;
+                continue;
+            }
 
             var ceiling = span.next != 0 ?
                               pool.Span(span.next).smin :
@@ -266,6 +302,33 @@ internal static class DropDownLinkGenerator
         }
 
         return found;
+    }
+
+    private static bool HasLateralOpenVerticalGap
+    (
+        RcHeightfield shf,
+        int           cx,
+        int           cz,
+        int           px,
+        int           pz,
+        int           minY,
+        int           maxY
+    )
+    {
+        for (var lat = -1; lat <= 1; lat += 2)
+        {
+            var lx = cx + (px * lat);
+            var lz = cz + (pz * lat);
+
+            if (lx < 0 || lx >= shf.width ||
+                lz < 0 || lz >= shf.height)
+                return false;
+
+            if (!HasOpenVerticalGap(shf, lx, lz, minY, maxY))
+                return false;
+        }
+
+        return true;
     }
 
     private static bool HasWalkableCompactSpanNear
@@ -307,6 +370,8 @@ internal static class DropDownLinkGenerator
         int                  maxDropVoxels,
         int                  clearanceVoxels,
         int                  groundToleranceVoxels,
+        int                  bodyRadiusVoxels,
+        int                  maxLipStepUpVoxels,
         out int              landX,
         out int              landZ,
         out int              landY
@@ -376,9 +441,12 @@ internal static class DropDownLinkGenerator
                         lipY,
                         dropEdgeStep,
                         step,
+                        nSpan.y,
                         dropVoxels,
                         clearanceVoxels,
-                        groundToleranceVoxels
+                        groundToleranceVoxels,
+                        bodyRadiusVoxels,
+                        maxLipStepUpVoxels
                     ))
                     continue;
 
@@ -404,31 +472,37 @@ internal static class DropDownLinkGenerator
         int           lipY,
         int           dropEdgeStep,
         int           landStep,
+        int           landY,
         int           dropVoxels,
         int           clearanceVoxels,
-        int           groundToleranceVoxels
+        int           groundToleranceVoxels,
+        int           bodyRadiusVoxels,
+        int           maxLipStepUpVoxels
     )
     {
-        var airSpan = landStep - lipStep;
-
-        if (airSpan <= 1)
-            return true;
-
+        var airSpan    = landStep - lipStep;
         var invAirSpan = 1f / airSpan;
+        var px         = -dz;
+        var pz         = dx;
 
-        for (var k = dropEdgeStep; k < landStep; ++k)
+        for (var k = dropEdgeStep; k <= landStep; ++k)
         {
-            var frac = (k - lipStep) * invAirSpan;
-            var arcY = lipY - (int)MathF.Ceiling(dropVoxels * frac * frac);
+            var frac      = (k - lipStep) * invAirSpan;
+            var arcY      = k == landStep ? landY : lipY - (int)MathF.Ceiling(dropVoxels * frac * frac);
+            var enterStep = Math.Max(lipStep, k - bodyRadiusVoxels);
+            var enterFrac = (enterStep - lipStep) * invAirSpan;
+            var enterY    = enterStep == lipStep ? lipY : lipY - (int)MathF.Ceiling(dropVoxels * enterFrac * enterFrac);
+            var headTopY  = Math.Max(arcY, enterY) + clearanceVoxels;
+            var cx        = startX + (dx * k);
+            var cz        = startZ + (dz * k);
+            var centerFootY = Math.Min(lipY, arcY + groundToleranceVoxels);
 
-            if (!HasOpenVerticalGap
-                (
-                    shf,
-                    startX + (dx * k),
-                    startZ + (dz * k),
-                    arcY + groundToleranceVoxels,
-                    arcY + clearanceVoxels
-                ))
+            if (!HasOpenVerticalGap(shf, cx, cz, centerFootY, headTopY))
+                return false;
+
+            var lateralFootY = Math.Min(lipY + maxLipStepUpVoxels, arcY + maxLipStepUpVoxels);
+
+            if (!HasLateralOpenVerticalGap(shf, cx, cz, px, pz, lateralFootY, headTopY))
                 return false;
         }
 
