@@ -9,13 +9,27 @@ public readonly record struct JumpLaunchWindow
     float MinDist,
     float MaxDist,
     float PreferredLaunchMax,
-    float RunUpBackDist
-);
+    float RunUpBackDist,
+    float RunUpMinDist
+)
+{
+    public bool IsNarrowLanding =>
+        RunUpMinDist > MinDist;
+}
 
 public static class WaypointProgressionMath
 {
     private const float MIN_SEGMENT_LENGTH_SQ      = 0.000001f;
     private const float SEGMENT_END_CAPTURE_RADIUS = 0.05f;
+
+    // Observed in game: the character leaves the ground about 0.12s after the jump action.
+    private const float JUMP_TAKEOFF_LATENCY       = 0.12f;
+    private const float NARROW_LANDING_EDGE_MARGIN = 0.25f;
+
+    // Measured in game: pressing forward and jump together from rest covers about 2m on flat ground.
+    public const float STANDING_JUMP_SPEED          = 2.9f;
+    private const float STANDING_JUMP_REACH_MARGIN  = 0.10f;
+    private const float DROP_OVER_MAX_WALK         = 3.0f;
 
     public static int ConsumeGroundWaypoints
     (
@@ -188,13 +202,18 @@ public static class WaypointProgressionMath
         return false;
     }
 
+    /// <summary>
+    ///     Computes the distances to the landing node at which a jump should launch.
+    ///     A finite <paramref name="landingDepth" /> is the walkable depth past that node; launch moves back when the arc would overshoot it.
+    /// </summary>
     public static bool TryComputeJumpLaunchWindow
     (
         float                deltaY,
         float                launchSpeed,
         float                runUpSpeed,
         float                linkLenXZ,
-        out JumpLaunchWindow window
+        out JumpLaunchWindow window,
+        float                landingDepth = float.PositiveInfinity
     )
     {
         window = default;
@@ -221,8 +240,82 @@ public static class WaypointProgressionMath
             MathF.Max(runUpMax + 1.25f, 5.5f)
         );
 
-        window = new(minDist, maxDist, preferredLaunchMax, runUpBackDist);
+        var runUpMinDist   = minDist;
+        var travelDist     = maxDist + (launchSpeed * JUMP_TAKEOFF_LATENCY);
+        var maxLandingMiss = landingDepth + NARROW_LANDING_EDGE_MARGIN;
+
+        if (travelDist - preferredLaunchMax > maxLandingMiss)
+        {
+            preferredLaunchMax = travelDist - (landingDepth * 0.5f);
+            maxDist            = MathF.Max(maxDist, preferredLaunchMax);
+            runUpMinDist       = MathF.Max(minDist, travelDist - maxLandingMiss);
+            runUpBackDist      = MathF.Max(runUpBackDist, preferredLaunchMax + 1.15f);
+        }
+
+        window = new(minDist, maxDist, preferredLaunchMax, runUpBackDist, runUpMinDist);
         return true;
+    }
+
+    /// <summary>
+    ///     Returns whether a jump from rest, <paramref name="distXZ" /> away from the landing node, ends on the landing surface.
+    /// </summary>
+    public static bool CanReachWithStandingJump
+    (
+        float deltaY,
+        float distXZ,
+        float landingDepth
+    )
+    {
+        if (!WorldCharacterPhysics.TryComputeJumpClearanceTimeWindow(deltaY, out var riseTime, out var fallTime))
+            return false;
+
+        // The landing node sits one body radius inside the physical edge.
+        var edgeDist = distXZ - WorldCharacterPhysics.COLLISION_SPHERE_RADIUS;
+        var reach    = STANDING_JUMP_SPEED * fallTime;
+        return edgeDist >= STANDING_JUMP_SPEED * riseTime       &&
+               reach    >= edgeDist + STANDING_JUMP_REACH_MARGIN &&
+               reach    <= distXZ + landingDepth + NARROW_LANDING_EDGE_MARGIN;
+    }
+
+    /// <summary>
+    ///     Estimates the horizontal distance covered from the jump action until the arc falls back to <paramref name="deltaY" />.
+    /// </summary>
+    public static float EstimateRunningJumpTravel
+    (
+        float deltaY,
+        float speed
+    ) =>
+        WorldCharacterPhysics.TryComputeJumpClearanceTimeWindow(MathF.Max(deltaY, 0.01f), out _, out var fallTime) ?
+            speed * (fallTime + JUMP_TAKEOFF_LATENCY) :
+            0f;
+
+    /// <summary>
+    ///     Returns whether the path drops off the far side shortly after the jump, so overshooting the landing is harmless.
+    /// </summary>
+    public static bool DropsForwardAfterJump
+    (
+        IReadOnlyList<NavigationStep> steps,
+        int                           jumpStepIndex
+    )
+    {
+        var jumpDirXZ  = (steps[jumpStepIndex].End - steps[jumpStepIndex].Start) with { Y = 0f };
+        var walkedDist = 0f;
+
+        for (var i = jumpStepIndex + 1; i < steps.Count && walkedDist <= DROP_OVER_MAX_WALK; ++i)
+        {
+            var step      = steps[i];
+            var stepDirXZ = (step.End - step.Start) with { Y = 0f };
+
+            if (step.Action == NavigationActionKind.Drop)
+                return Vector3.Dot(stepDirXZ, jumpDirXZ) > 0f;
+
+            if (step.Action != NavigationActionKind.Walk)
+                return false;
+
+            walkedDist += stepDirXZ.Length();
+        }
+
+        return false;
     }
 
     public static bool ShouldPreAdvanceIntoJumpStep
@@ -230,7 +323,8 @@ public static class WaypointProgressionMath
         Vector3        currentPosition,
         NavigationStep walkStep,
         NavigationStep jumpStep,
-        float          effectiveSpeed
+        float          effectiveSpeed,
+        float          landingDepth = float.PositiveInfinity
     )
     {
         if (walkStep.Action != NavigationActionKind.Walk ||
@@ -248,7 +342,7 @@ public static class WaypointProgressionMath
         if (linkLenXZ < 0.1f)
             return false;
 
-        if (!TryComputeJumpLaunchWindow(deltaY, effectiveSpeed, effectiveSpeed, linkLenXZ, out var win))
+        if (!TryComputeJumpLaunchWindow(deltaY, effectiveSpeed, effectiveSpeed, linkLenXZ, out var win, landingDepth))
             return false;
 
         var flatWalkEnd   = walkStep.End with { Y = 0f };
@@ -272,7 +366,7 @@ public static class WaypointProgressionMath
         if (DistanceToLineSegment(flatCurr, flatWalkStart, flatWalkEnd) > 1.25f)
             return false;
 
-        var maxStartDist = Math.Clamp(MathF.Max(1.5f, (win.MaxDist - linkLenXZ) + 1.25f), 1.5f, 4.5f);
+        var maxStartDist = Math.Clamp((win.MaxDist - linkLenXZ) + 1.25f, 1.5f, MathF.Max(4.5f, (win.PreferredLaunchMax - linkLenXZ) + 1.25f));
 
         if (Vector3.Distance(flatCurr, flatJumpStart) > maxStartDist)
             return false;

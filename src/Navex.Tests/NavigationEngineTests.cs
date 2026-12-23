@@ -15,6 +15,7 @@ using Navex.Core.Plan;
 using Navex.Core.Query.Flight;
 using Navex.Core.Query.Ground;
 using Navex.Core.Query.Hybrid;
+using Navex.Core.World;
 
 namespace Navex.Tests;
 
@@ -1582,6 +1583,96 @@ public sealed class NavigationEngineTests
         {
             ledgeData.Release();
         }
+    }
+
+    [Theory]
+    [InlineData(6f)]
+    [InlineData(7.8f)]
+    [InlineData(8.74f)]
+    [InlineData(12f)]
+    public void NarrowWallJumpLandsOnWallWhenStoppedMidAir(float speed)
+    {
+        // Lakeland wall: landing node 0, walkable depth 0.62, solid top spans -0.63 (near) to 1.12 (far).
+        const float DELTA_Y       = 0.69f;
+        const float LINK_LEN      = 2.0f;
+        const float LANDING_DEPTH = 0.62f;
+        const float NEAR_EDGE     = -0.63f;
+        const float FAR_EDGE      = 1.12f;
+        const float STOP_DISTANCE = 3.0f;
+
+        foreach (var fps in new[] { 30f, 60f, 144f })
+        {
+            foreach (var latency in new[] { 0.08f, 0.12f, 0.15f })
+            {
+                Assert.True(WaypointProgressionMath.TryComputeJumpLaunchWindow(DELTA_Y, speed, speed, LINK_LEN, out var aimed, LANDING_DEPTH));
+                var launchX = SimulateLaunchX(aimed, fps);
+                Assert.True(-launchX > STOP_DISTANCE, $"launch must precede the external stop, got {launchX:F2}");
+                Assert.InRange(LandingX(launchX, latency), NEAR_EDGE, FAR_EDGE);
+
+                // Without the landing depth the same jump clears the wall entirely.
+                Assert.True(WaypointProgressionMath.TryComputeJumpLaunchWindow(DELTA_Y, speed, speed, LINK_LEN, out var unaware));
+                Assert.True(LandingX(SimulateLaunchX(unaware, fps), latency) > FAR_EDGE);
+            }
+        }
+
+        return;
+
+        float SimulateLaunchX(JumpLaunchWindow window, float fps)
+        {
+            var x = -12f;
+
+            while (-x - Math.Clamp(speed * 0.030f, 0.08f, 0.35f) > window.PreferredLaunchMax)
+                x += speed / fps;
+
+            Assert.True(-x >= window.RunUpMinDist);
+            return x;
+        }
+
+        float LandingX(float launchX, float latency)
+        {
+            Assert.True(WorldCharacterPhysics.TryComputeJumpClearanceTimeWindow(DELTA_Y, out _, out var fallTime));
+            return launchX + (speed * (latency + fallTime));
+        }
+    }
+
+    [Theory]
+    [InlineData(0.69f, 2.00f, 0.62f, true)]  // Lakeland wall from the link start
+    [InlineData(0.69f, 1.50f, 0.62f, true)]
+    [InlineData(0.80f, 2.35f, 0.62f, false)] // stopping 0.35m short of the link start is out of reach
+    [InlineData(0.69f, 0.60f, 0.62f, false)] // too close: hits the wall before clearing the top
+    [InlineData(0.69f, 2.60f, 0.62f, false)] // too far
+    [InlineData(1.60f, 2.25f, 0.62f, false)] // high ledge: too little air time
+    [InlineData(1.85f, 1.00f, 0.62f, false)] // above jump height
+    public void StandingJumpReachMatchesMeasuredDistance(float deltaY, float dist, float depth, bool expected)
+    {
+        Assert.Equal(expected, WaypointProgressionMath.CanReachWithStandingJump(deltaY, dist, depth));
+
+        if (!expected)
+            return;
+
+        // The measured 2m is approximate: 1.7m and 2.3m must land on the wall as well.
+        Assert.True(WorldCharacterPhysics.TryComputeJumpClearanceTimeWindow(deltaY, out _, out var fallTime));
+        var flatTime = 2f * WorldCharacterPhysics.JUMP_SPEED / WorldCharacterPhysics.GRAVITY;
+
+        foreach (var flatDistance in new[] { 1.7f, 2.0f, 2.3f })
+            Assert.InRange((flatDistance / flatTime * fallTime) - dist, -0.5f, depth + 0.5f);
+    }
+
+    [Fact]
+    public void JumpLaunchWindowKeepsNormalLaunchOnDeepLandings()
+    {
+        Assert.True(WaypointProgressionMath.TryComputeJumpLaunchWindow(1.0f, 6f, 6f, 1.5f, out var normal));
+        Assert.True(WaypointProgressionMath.TryComputeJumpLaunchWindow(1.0f, 6f, 6f, 1.5f, out var deep, 5f));
+        Assert.Equal(normal, deep);
+        Assert.Equal(normal.MinDist, normal.RunUpMinDist);
+
+        var jump     = new NavigationStep(NavigationActionKind.Jump, new(0f, 0f, 0f), new(2f, 1f, 0f), 0.25f);
+        var walk     = new NavigationStep(NavigationActionKind.Walk, new(2f, 1f, 0f), new(3f, 1f, 0f), 0.25f);
+        var dropOver = new NavigationStep(NavigationActionKind.Drop, new(3f, 1f, 0f), new(5f, 0f, 0f), 0.25f);
+        var dropBack = new NavigationStep(NavigationActionKind.Drop, new(3f, 1f, 0f), new(1f, 0f, 0f), 0.25f);
+        Assert.True(WaypointProgressionMath.DropsForwardAfterJump([jump, walk, dropOver], 0));
+        Assert.False(WaypointProgressionMath.DropsForwardAfterJump([jump, walk, dropBack], 0));
+        Assert.False(WaypointProgressionMath.DropsForwardAfterJump([jump, walk], 0));
     }
 
     [Fact]

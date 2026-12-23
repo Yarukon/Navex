@@ -57,6 +57,26 @@ public sealed class NavigationMoveExecutor
 
     private const int MAX_JUMP_FAILURES = 1;
 
+    private const float JUMP_LANDING_PROBE_DIST = 8f;
+
+    private const float NARROW_JUMP_ALIGNMENT_MAX_RAD = 10f * (MathF.PI / 180f);
+
+    private const float STANDING_JUMP_START_RADIUS = 0.35f;
+
+    private const float STANDING_JUMP_ARRIVAL_RADIUS = 0.10f;
+
+    private const float STANDING_JUMP_HOLD_RADIUS = 1.0f;
+
+    private const float STANDING_JUMP_MAX_SPEED = 0.2f;
+
+    private const double STANDING_JUMP_APPROACH_TIMEOUT_SECONDS = 2.5d;
+
+    private const double STANDING_JUMP_AIM_TIMEOUT_SECONDS = 1.0d;
+
+    private const float JUMP_TRACE_LIFTOFF_HEIGHT = 0.03f;
+
+    private const double JUMP_TRACE_TIMEOUT_SECONDS = 6.0d;
+
     private const float TAKEOFF_COOLDOWN_SECONDS = 0.35f;
 
     private const int MAX_TAKEOFF_FAILURES = 3;
@@ -98,6 +118,8 @@ public sealed class NavigationMoveExecutor
     {
         None,
         PrepareRunUp,
+        StandingApproach,
+        StandingAim,
         RunAndLaunch,
         LaunchPending,
         Airborne
@@ -154,6 +176,22 @@ public sealed class NavigationMoveExecutor
     private int jumpRunUpCount;
 
     private int jumpFailCount;
+
+    private bool standingJumpTried;
+
+    private long jumpTraceTimestamp;
+
+    private Vector3 jumpTraceStart;
+
+    private Vector3 jumpTraceTarget;
+
+    private double jumpTraceLiftoffSeconds;
+
+    private bool jumpTraceSawJumping;
+
+    private int landingDepthStepIndex = -1;
+
+    private float landingDepth;
 
     private long observedSessionEpoch;
 
@@ -427,6 +465,8 @@ public sealed class NavigationMoveExecutor
 
     public void Update()
     {
+        UpdateJumpTrace();
+
         if (dataStore.SessionEpoch != observedSessionEpoch)
         {
             StopInternal(NavigationPlanState.Invalid);
@@ -667,14 +707,15 @@ public sealed class NavigationMoveExecutor
         gameControl.CancelAutoControl();
 
         var startPos = worldState.ReferencePosition;
-        activePath           = path;
-        activeStepIndex      = 0;
-        previousPosition     = startPos;
-        takeoffGroundY       = null;
-        recoveryClimbTargetY = null;
-        landContactTimestamp = 0;
-        takeoffFailCount     = 0;
-        bestStepDistanceSq   = null;
+        activePath            = path;
+        activeStepIndex       = 0;
+        landingDepthStepIndex = -1;
+        previousPosition      = startPos;
+        takeoffGroundY        = null;
+        recoveryClimbTargetY  = null;
+        landContactTimestamp  = 0;
+        takeoffFailCount      = 0;
+        bestStepDistanceSq    = null;
         ResetJumpState();
         ResetStuckClock(startPos);
     }
@@ -758,7 +799,7 @@ public sealed class NavigationMoveExecutor
                 var currentSpeed   = gameControl?.GetCurrentMoveSpeed() ?? 0f;
                 var effectiveSpeed = MathF.Max(currentSpeed, baseSpeed * 0.85f);
 
-                if (WaypointProgressionMath.ShouldPreAdvanceIntoJumpStep(currentPos, step, nextStep, effectiveSpeed))
+                if (WaypointProgressionMath.ShouldPreAdvanceIntoJumpStep(currentPos, step, nextStep, effectiveSpeed, ResolveJumpLandingDepth(stepIndex + 1)))
                 {
                     nextStepIndex = stepIndex + 1;
                     return true;
@@ -1405,7 +1446,7 @@ public sealed class NavigationMoveExecutor
                                currentSpeed :
                                runUpSpeed;
 
-        if (!WaypointProgressionMath.TryComputeJumpLaunchWindow(deltaY, launchSpeed, runUpSpeed, linkLenXZ, out var launchWindow))
+        if (!WaypointProgressionMath.TryComputeJumpLaunchWindow(deltaY, launchSpeed, runUpSpeed, linkLenXZ, out var launchWindow, ResolveJumpLandingDepth(activeStepIndex)))
         {
             var distToStartXZ = new Vector3(step.Start.X - currentPos.X, 0f, step.Start.Z - currentPos.Z).Length();
 
@@ -1435,6 +1476,10 @@ public sealed class NavigationMoveExecutor
 
         linkDirXZ = Vector3.Normalize(linkDirXZ);
 
+        if (ShouldUseStandingJump(step, distXZ, linkLenXZ, launchWindow) &&
+            DriveStandingJump(step, currentPos, toEndXZ))
+            return true;
+
         if (jumpPhase == JumpExecutionPhase.PrepareRunUp &&
             jumpRunUpTarget is { } runUpTarget)
         {
@@ -1446,7 +1491,7 @@ public sealed class NavigationMoveExecutor
                 runUpElapsed              >= JUMP_RUN_UP_TIMEOUT_SECONDS)
             {
                 if (runUpElapsed >= JUMP_RUN_UP_TIMEOUT_SECONDS &&
-                    distXZ       < launchWindow.MinDist)
+                    distXZ       < launchWindow.RunUpMinDist)
                     jumpRunUpCount = MAX_JUMP_RUN_UPS;
 
                 jumpPhase       = JumpExecutionPhase.RunAndLaunch;
@@ -1458,7 +1503,7 @@ public sealed class NavigationMoveExecutor
                 return true;
             }
         }
-        else if (distXZ         < launchWindow.MinDist &&
+        else if (distXZ         < launchWindow.RunUpMinDist &&
                  jumpRunUpCount < MAX_JUMP_RUN_UPS)
         {
             var desiredRunUp = new Vector3
@@ -1493,25 +1538,273 @@ public sealed class NavigationMoveExecutor
         var frameLead       = Math.Clamp(currentSpeed * 0.030f, 0.08f, 0.35f);
         var predictedDistXZ = distXZ - frameLead;
 
-        var canNormalLaunch = distXZ          >= launchWindow.MinDist            &&
+        // With no room left for a full run-up, launch as early as the jump can still clear the edge.
+        var minLaunchDist = jumpRunUpCount >= MAX_JUMP_RUN_UPS ?
+                                launchWindow.MinDist :
+                                launchWindow.RunUpMinDist;
+        var canNormalLaunch = distXZ          >= minLaunchDist                   &&
                               predictedDistXZ <= launchWindow.PreferredLaunchMax &&
                               currentSpeed    >= baseSpeed * 0.70f;
         var canCloseRangeFallback = distXZ         < launchWindow.MinDist &&
                                     jumpRunUpCount >= MAX_JUMP_RUN_UPS;
 
-        if ((canNormalLaunch || canCloseRangeFallback) &&
-            IsAlignedWithDirection(toEndXZ)            &&
-            now >= nextJumpAllowedTimestamp            &&
+        // Takeoff direction cannot be corrected in the air, so a narrow landing needs a tighter heading.
+        var maxAlignmentRad = launchWindow.IsNarrowLanding && jumpRunUpCount < MAX_JUMP_RUN_UPS ?
+                                  NARROW_JUMP_ALIGNMENT_MAX_RAD :
+                                  JUMP_ALIGNMENT_MAX_RAD;
+
+        if ((canNormalLaunch || canCloseRangeFallback)       &&
+            IsAlignedWithDirection(toEndXZ, maxAlignmentRad) &&
+            now >= nextJumpAllowedTimestamp                  &&
             gameControl.CanJump())
-        {
-            gameControl.ExecuteJump();
-            nextJumpAllowedTimestamp = now + (long)(JUMP_COOLDOWN_SECONDS * Stopwatch.Frequency);
-            jumpPhase                = JumpExecutionPhase.LaunchPending;
-            jumpLaunchTimestamp      = now;
-            jumpRunUpTarget          = null;
-        }
+            LaunchJump(step, currentPos, "Running", WaypointProgressionMath.EstimateRunningJumpTravel(deltaY, currentSpeed));
 
         return false;
+    }
+
+    private bool ShouldUseStandingJump
+    (
+        NavigationStep   step,
+        float            distXZ,
+        float            linkLenXZ,
+        JumpLaunchWindow launchWindow
+    )
+    {
+        if (standingJumpTried)
+            return false;
+
+        if (jumpPhase is JumpExecutionPhase.StandingApproach or JumpExecutionPhase.StandingAim)
+            return true;
+
+        return launchWindow.IsNarrowLanding          &&
+               distXZ < launchWindow.RunUpMinDist    &&
+               !condition[ConditionFlag.Mounted]     &&
+               !gameControl.IsSwimming()             &&
+               WaypointProgressionMath.CanReachWithStandingJump(step.End.Y - step.Start.Y, linkLenXZ, ResolveJumpLandingDepth(activeStepIndex));
+    }
+
+    private bool DriveStandingJump
+    (
+        NavigationStep step,
+        Vector3        currentPos,
+        Vector3        toEndXZ
+    )
+    {
+        var now = Stopwatch.GetTimestamp();
+
+        if (jumpPhase is not (JumpExecutionPhase.StandingApproach or JumpExecutionPhase.StandingAim))
+        {
+            jumpPhase          = JumpExecutionPhase.StandingApproach;
+            jumpPhaseTimestamp = now;
+            jumpRunUpTarget    = null;
+        }
+
+        var elapsed  = Stopwatch.GetElapsedTime(jumpPhaseTimestamp).TotalSeconds;
+        var deltaY   = step.End.Y - currentPos.Y;
+        var distXZ   = toEndXZ.Length();
+        var canReach = WaypointProgressionMath.CanReachWithStandingJump(deltaY, distXZ, ResolveJumpLandingDepth(activeStepIndex));
+
+        if (jumpPhase == JumpExecutionPhase.StandingApproach)
+        {
+            // Never stop short of the start: every extra centimetre comes out of the landing margin.
+            var startDist = ((step.Start - currentPos) with { Y = 0f }).Length();
+            var linkLenXZ = ((step.End - step.Start) with { Y = 0f }).Length();
+            var arrived   = startDist <= STANDING_JUMP_ARRIVAL_RADIUS ||
+                            (startDist <= STANDING_JUMP_START_RADIUS && distXZ <= linkLenXZ);
+
+            if (!arrived)
+            {
+                if (elapsed >= STANDING_JUMP_APPROACH_TIMEOUT_SECONDS)
+                    return AbandonStandingJump("未能走到起跳点", currentPos, distXZ);
+
+                DriveGroundTo(step.Start);
+                return true;
+            }
+
+            jumpPhase          = JumpExecutionPhase.StandingAim;
+            jumpPhaseTimestamp = now;
+            elapsed            = 0d;
+        }
+
+        if (gameControl.GetCurrentMoveSpeed() > STANDING_JUMP_MAX_SPEED              ||
+            !IsAlignedWithDirection(toEndXZ, NARROW_JUMP_ALIGNMENT_MAX_RAD) ||
+            now < nextJumpAllowedTimestamp                                  ||
+            !gameControl.CanJump())
+        {
+            if (elapsed >= STANDING_JUMP_AIM_TIMEOUT_SECONDS)
+                return AbandonStandingJump("未能站定并转正", currentPos, distXZ);
+
+            HoldAndFace(currentPos, toEndXZ);
+            return true;
+        }
+
+        if (!canReach ||
+            !WorldCharacterPhysics.TryComputeJumpClearanceTimeWindow(deltaY, out _, out var fallTime))
+            return AbandonStandingJump("站定位置够不到落点", currentPos, distXZ);
+
+        standingJumpTried = true;
+        DriveGroundTo(step.End);
+        LaunchJump(step, currentPos, "Standing", WaypointProgressionMath.STANDING_JUMP_SPEED * fallTime);
+        return true;
+    }
+
+    private bool AbandonStandingJump
+    (
+        string  reason,
+        Vector3 currentPos,
+        float   distXZ
+    )
+    {
+        log.Debug($"[NavigationMoveExecutor] 放弃原地起跳，改用助跑: {reason}, Pos={currentPos:f2}, Dist={distXZ:f2}, Speed={gameControl.GetCurrentMoveSpeed():f2}");
+        standingJumpTried          = true;
+        jumpPhase                  = JumpExecutionPhase.None;
+        movement.EnableFacingAlign = false;
+        return false;
+    }
+
+    private void HoldAndFace
+    (
+        Vector3 currentPos,
+        Vector3 directionXZ
+    )
+    {
+        movement.Enabled              = true;
+        movement.DesiredPosition      = currentPos;
+        movement.AllowVerticalControl = false;
+        movement.Precision            = STANDING_JUMP_HOLD_RADIUS;
+        movement.DesiredFacing        = Angle.FromDirectionXZ(directionXZ);
+        movement.EnableFacingAlign    = true;
+        gameControl.ResetAFKTime();
+    }
+
+    private void LaunchJump
+    (
+        NavigationStep step,
+        Vector3        currentPos,
+        string         mode,
+        float          expectedTravel
+    )
+    {
+        gameControl.ExecuteJump();
+
+        var now = Stopwatch.GetTimestamp();
+        nextJumpAllowedTimestamp = now + (long)(JUMP_COOLDOWN_SECONDS * Stopwatch.Frequency);
+        jumpPhase                = JumpExecutionPhase.LaunchPending;
+        jumpLaunchTimestamp      = now;
+        jumpRunUpTarget          = null;
+
+        jumpTraceTimestamp      = now;
+        jumpTraceStart          = currentPos;
+        jumpTraceTarget         = step.End;
+        jumpTraceLiftoffSeconds = -1d;
+        jumpTraceSawJumping     = false;
+
+        var toEndXZ = (step.End - currentPos) with { Y = 0f };
+        var dist    = toEndXZ.Length();
+        var landing = dist > 1e-3f ?
+                          currentPos + (toEndXZ / dist * expectedTravel) :
+                          currentPos;
+        log.Debug
+        (
+            $"[NavigationMoveExecutor] 跳跃起跳: Mode={mode}, Pos={currentPos:f2}, Target={step.End:f2}, Dist={dist:f2}, Speed={gameControl.GetCurrentMoveSpeed():f2}, LandingDepth={ResolveJumpLandingDepth(activeStepIndex):f2}, ExpectedLanding=<{landing.X:f2}, {landing.Z:f2}>"
+        );
+    }
+
+    /// <summary>
+    ///     记录离地与落地数据；外部停止导航后仍会跟踪到落地。
+    /// </summary>
+    private void UpdateJumpTrace()
+    {
+        if (jumpTraceTimestamp == 0)
+            return;
+
+        var elapsed = Stopwatch.GetElapsedTime(jumpTraceTimestamp).TotalSeconds;
+
+        if (elapsed >= JUMP_TRACE_TIMEOUT_SECONDS ||
+            worldState.LocalPlayer == null)
+        {
+            jumpTraceTimestamp = 0;
+            return;
+        }
+
+        var pos       = worldState.ReferencePosition;
+        var isJumping = gameControl.IsJumping();
+        var movedXZ   = ((pos - jumpTraceStart) with { Y = 0f }).Length();
+        jumpTraceSawJumping |= isJumping;
+
+        if (jumpTraceLiftoffSeconds < 0d &&
+            pos.Y > jumpTraceStart.Y + JUMP_TRACE_LIFTOFF_HEIGHT)
+        {
+            jumpTraceLiftoffSeconds = elapsed;
+            log.Debug($"[NavigationMoveExecutor] 跳跃离地: T={elapsed:f3}s, Pos={pos:f2}, Moved={movedXZ:f2}, Speed={gameControl.GetCurrentMoveSpeed():f2}");
+        }
+
+        if (!jumpTraceSawJumping ||
+            isJumping)
+            return;
+
+        var toTargetXZ = (jumpTraceTarget - jumpTraceStart) with { Y = 0f };
+        var pastTarget = toTargetXZ.LengthSquared() > 1e-4f ?
+                             Vector3.Dot((pos - jumpTraceTarget) with { Y = 0f }, Vector3.Normalize(toTargetXZ)) :
+                             0f;
+        log.Debug
+        (
+            $"[NavigationMoveExecutor] 跳跃落地: T={elapsed:f3}s, Liftoff={jumpTraceLiftoffSeconds:f3}s, Pos={pos:f2}, Moved={movedXZ:f2}, PastTarget={pastTarget:f2}, DeltaY={pos.Y - jumpTraceTarget.Y:f2}"
+        );
+        jumpTraceTimestamp = 0;
+    }
+
+    private float ResolveJumpLandingDepth
+    (
+        int jumpStepIndex
+    )
+    {
+        if (landingDepthStepIndex != jumpStepIndex)
+        {
+            landingDepthStepIndex = jumpStepIndex;
+            landingDepth          = MeasureJumpLandingDepth(jumpStepIndex);
+        }
+
+        return landingDepth;
+    }
+
+    private float MeasureJumpLandingDepth
+    (
+        int jumpStepIndex
+    )
+    {
+        if (activePath                   == null ||
+            dataStore.Current?.Ground is not { } ground ||
+            WaypointProgressionMath.DropsForwardAfterJump(activePath.Steps, jumpStepIndex))
+            return float.PositiveInfinity;
+
+        var step   = activePath.Steps[jumpStepIndex];
+        var linkXZ = (step.End - step.Start) with { Y = 0f };
+
+        if (linkXZ.LengthSquared() < 0.01f)
+            return float.PositiveInfinity;
+
+        var query = new DtNavMeshQuery(ground.Mesh);
+        var status = query.FindNearestPoly
+        (
+            step.End.ToRecast(),
+            new(0.5f, 1.0f, 0.5f),
+            GroundAndWaterFilter,
+            out var landRef,
+            out var landPt,
+            out _
+        );
+
+        if (status.Failed() || landRef == 0)
+            return float.PositiveInfinity;
+
+        var        probeEnd  = landPt.ToSystem() + (Vector3.Normalize(linkXZ) * JUMP_LANDING_PROBE_DIST);
+        Span<long> path      = stackalloc long[64];
+        var        rayStatus = query.Raycast(landRef, landPt, probeEnd.ToRecast(), GroundAndWaterFilter, out var t, out _, path, out _, path.Length);
+
+        return rayStatus.Failed() || t >= 1f ?
+                   float.PositiveInfinity :
+                   MathF.Max(0f, t) * JUMP_LANDING_PROBE_DIST;
     }
 
     private Vector3 ClampRunUpTargetToNavmesh
@@ -1566,6 +1859,7 @@ public sealed class NavigationMoveExecutor
     )
     {
         movement.Enabled              = true;
+        movement.EnableFacingAlign    = false;
         movement.DesiredPosition      = target;
         movement.AllowVerticalControl = false;
         movement.Precision            = MIN_FINAL_TOLERANCE;
@@ -1574,7 +1868,8 @@ public sealed class NavigationMoveExecutor
 
     private bool IsAlignedWithDirection
     (
-        Vector3 directionXZ
+        Vector3 directionXZ,
+        float   maxRad = JUMP_ALIGNMENT_MAX_RAD
     )
     {
         var player = worldState.LocalPlayer;
@@ -1585,7 +1880,7 @@ public sealed class NavigationMoveExecutor
 
         var desired = Angle.FromDirectionXZ(directionXZ);
         var delta   = (desired - player.Rotation.Radians()).Normalized().Rad;
-        return MathF.Abs(delta) <= JUMP_ALIGNMENT_MAX_RAD;
+        return MathF.Abs(delta) <= maxRad;
     }
 
     private void TryExecuteFlatJump
@@ -1611,10 +1906,7 @@ public sealed class NavigationMoveExecutor
             !gameControl.CanJump())
             return;
 
-        gameControl.ExecuteJump();
-        nextJumpAllowedTimestamp = now + (long)(JUMP_COOLDOWN_SECONDS * Stopwatch.Frequency);
-        jumpPhase                = JumpExecutionPhase.LaunchPending;
-        jumpLaunchTimestamp      = now;
+        LaunchJump(step, currentPos, "Flat", WaypointProgressionMath.EstimateRunningJumpTravel(step.End.Y - currentPos.Y, gameControl.GetCurrentMoveSpeed()));
     }
 
     private void ResetJumpState()
@@ -1625,6 +1917,9 @@ public sealed class NavigationMoveExecutor
         jumpLaunchTimestamp = 0;
         jumpRunUpCount      = 0;
         jumpFailCount       = 0;
+        standingJumpTried   = false;
+
+        movement.EnableFacingAlign = false;
     }
 
     private bool DriveTakeoff
@@ -2056,6 +2351,9 @@ public sealed class NavigationMoveExecutor
         cts.Dispose();
     }
 
-    private void ResetHooks() =>
-        movement.Enabled = false;
+    private void ResetHooks()
+    {
+        movement.Enabled           = false;
+        movement.EnableFacingAlign = false;
+    }
 }
