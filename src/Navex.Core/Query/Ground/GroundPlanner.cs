@@ -13,7 +13,7 @@ using static DtDetour;
 
 public sealed class GroundPlanner : IGroundPlanner
 {
-    private const int MAX_SEARCH_ITERATIONS = 65536;
+    private const int MAX_SEARCH_ITERATIONS = 98304;
 
     private const int MAX_STRAIGHT_PATH_POINTS = 2048;
 

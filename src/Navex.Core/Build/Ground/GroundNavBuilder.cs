@@ -68,6 +68,9 @@ public sealed class GroundNavBuilder : IGroundBuilder
     // Links may land in the neighbouring tile, so each tile also rasterises this far beyond its own area.
     private const float LINK_BORDER_WORLD_SIZE = 3.5f;
 
+    // Half cells always kept clear of ledges, where the collision sphere alone would allow standing on the rim.
+    private const int EROSION_EDGE_MARGIN = 3;
+
     private const int REGION_MIN_AREA = 48;
 
     private const int REGION_MERGE_AREA = 400;
@@ -960,7 +963,16 @@ public sealed class GroundNavBuilder : IGroundBuilder
             );
         }
 
-        RcAreas.ErodeWalkableArea(telemetry, spec.WalkableRadiusVoxels, chf);
+        RcAreas.ErodeWalkableAreaWithSphere
+        (
+            telemetry,
+            shf,
+            spec.WalkableRadiusVoxels,
+            EROSION_EDGE_MARGIN,
+            WorldCharacterPhysics.COLLISION_SPHERE_CENTER_Y,
+            WorldCharacterPhysics.COLLISION_SPHERE_RADIUS,
+            chf
+        );
 
         if (options.ClassifyUnlandableGround)
             UnlandableGroundClassifier.MarkAreas(CollectionsMarshal.AsSpan(jobs), chf);

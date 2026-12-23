@@ -631,6 +631,85 @@ public sealed class NavigationEngineTests
     }
 
     [Theory]
+    [InlineData(1.45f, true)]
+    [InlineData(0.95f, false)]
+    public void SlantedPassageOpensOnlyWhereTheCollisionSphereFits
+    (
+        float width,
+        bool  passable
+    )
+    {
+        const float YAW = 0.6f;
+
+        var scene = new BuildScene();
+        scene.Meshes.Add("floor", CreateRotatedBox(new(-8f, -1f, -0.1f), new(8f, 0f, width + 0.1f), YAW));
+        scene.Meshes.Add("wall-left", CreateRotatedBox(new(-8f, -1f, -0.3f), new(8f, 4f, 0f), YAW));
+        scene.Meshes.Add("wall-right", CreateRotatedBox(new(-8f, -1f, width), new(8f, 4f, width + 0.3f), YAW));
+
+        var data = new GroundNavBuilder().Build("test-slanted-passage", scene, new() { GenerateDropDownLinks = false, GenerateUpwardJumpLinks = false });
+
+        try
+        {
+            var path = new GroundPlanner().Plan(data, LogicalLinkSet.Empty, new(Along(-6f), Along(6f)));
+            Assert.Equal(passable, path.Status == PathfindStatus.Complete);
+        }
+        finally
+        {
+            data.Release();
+        }
+
+        Vector3 Along(float x) =>
+            Vector3.Transform(new(x, 0f, width * 0.5f), Matrix4x4.CreateRotationY(YAW));
+    }
+
+    [Theory]
+    [InlineData(1.8f)]
+    [InlineData(2.1f)]
+    public void DropLinksCoverShortBorderEdges
+    (
+        float width
+    )
+    {
+        // The only way off this beam is its narrow end.
+        var scene = new BuildScene();
+        scene.Meshes.Add("beam", CreateBoxMesh(MeshType.FileMesh, new(2f, -12f, 0f), new(10f, 4f, width), 0x7005UL));
+        scene.Meshes.Add("lower", CreateBoxMesh(MeshType.FileMesh, new(10f, -1f, -6f), new(20f, 0f, 6f), 0x7005UL));
+
+        var data = new GroundNavBuilder().Build("test-beam-drop", scene, new() { GenerateDropDownLinks = true, GenerateUpwardJumpLinks = false });
+
+        try
+        {
+            var path = new GroundPlanner().Plan(data, LogicalLinkSet.Empty, new(new(5f, 4f, width * 0.5f), new(16f, 0f, width * 0.5f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    private static Mesh CreateRotatedBox
+    (
+        Vector3 min,
+        Vector3 max,
+        float   yaw
+    )
+    {
+        var rot  = Matrix4x4.CreateRotationY(yaw);
+        var mesh = CreateBoxMesh(MeshType.FileMesh, min, max, 0x2000UL);
+        var xform = new Matrix4x3
+        (
+            new(rot.M11, rot.M12, rot.M13),
+            new(rot.M21, rot.M22, rot.M23),
+            new(rot.M31, rot.M32, rot.M33),
+            new(rot.M41, rot.M42, rot.M43)
+        );
+        mesh.Instances.Clear();
+        mesh.Instances.Add(new(1, xform, mesh.LocalBounds, 0x2000UL, PrimitiveFlags.None, PrimitiveFlags.None));
+        return mesh;
+    }
+
+    [Theory]
     [InlineData(0f)]
     [InlineData(-24.28f)]
     public void GroundNavBuilderBlocksBeveledHandrailSideClimb

@@ -46,6 +46,9 @@ internal static class DropDownLinkGenerator
 
     private const float MIN_EDGE_LENGTH = 0.80f;
 
+    // Detailed borders split into short edges; those only fill gaps the longer edges leave.
+    private const float MIN_GAP_EDGE_LENGTH = 0.50f;
+
     private const float EDGE_SAMPLE_SPACING = 1.5f;
 
     private const float CLUSTER_SCALE = 0.75f;
@@ -92,6 +95,7 @@ internal static class DropDownLinkGenerator
         var pCs     = pmesh.cs;
         var pCh     = pmesh.ch;
 
+        foreach (var fillGaps in (ReadOnlySpan<bool>)[false, true])
         for (var i = 0; i < pmesh.npolys; ++i)
         {
             var polyArea = pmesh.areas[i];
@@ -148,7 +152,8 @@ internal static class DropDownLinkGenerator
                 var ez      = bz - az;
                 var edgeLen = MathF.Sqrt((ex * ex) + (ez * ez));
 
-                if (edgeLen < MIN_EDGE_LENGTH)
+                if (edgeLen < MIN_GAP_EDGE_LENGTH ||
+                    (edgeLen < MIN_EDGE_LENGTH) != fillGaps)
                     continue;
 
                 var dirX = ez / edgeLen;
@@ -173,6 +178,9 @@ internal static class DropDownLinkGenerator
                     var px = ax + (ex * t);
                     var py = ay + ((by - ay) * t);
                     var pz = az + (ez * t);
+
+                    if (fillGaps && HasLinkNear(results, px, py, pz))
+                        continue;
 
                     if (!TryResolveBoundaryStart
                         (
@@ -279,6 +287,27 @@ internal static class DropDownLinkGenerator
         }
 
         return results;
+    }
+
+    private static bool HasLinkNear
+    (
+        List<DropDownLink> links,
+        float              x,
+        float              y,
+        float              z
+    )
+    {
+        foreach (var link in links)
+        {
+            var dx = link.Start.X - x;
+            var dz = link.Start.Z - z;
+
+            if ((dx * dx) + (dz * dz)        <= EDGE_SAMPLE_SPACING * EDGE_SAMPLE_SPACING &&
+                MathF.Abs(link.Start.Y - y) <= WorldCharacterPhysics.CHARACTER_HEIGHT)
+                return true;
+        }
+
+        return false;
     }
 
     private static bool TryResolveBoundaryStart
