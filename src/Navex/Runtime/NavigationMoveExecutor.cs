@@ -43,6 +43,8 @@ public sealed class NavigationMoveExecutor
 
     private const int MAX_STUCK_RETRIES = 3;
 
+    private const float REPATH_SPOT_RADIUS_SQ = 5f * 5f;
+
     private const float JUMP_COOLDOWN_SECONDS = 0.55f;
 
     private const float JUMP_LAND_MAX_DY_BELOW = 0.35f;
@@ -150,6 +152,8 @@ public sealed class NavigationMoveExecutor
     private float? bestStepDistanceSq;
 
     private int stuckRetryCount;
+
+    private readonly List<(Vector3 Position, int Count)> repathSpots = [];
 
     private int dropPassedStepIndex = -1;
 
@@ -605,6 +609,7 @@ public sealed class NavigationMoveExecutor
         takeoffFailCount     = 0;
         stuckRetryCount      = 0;
         bestStepDistanceSq   = null;
+        repathSpots.Clear();
         ResetJumpState();
         ResetHooks();
 
@@ -2288,6 +2293,14 @@ public sealed class NavigationMoveExecutor
             return;
         }
 
+        // Unlike stuckRetryCount this survives completed steps, so fall-and-walk-back loops end too.
+        if (CountRepathAtSpot(currentPos) > MAX_STUCK_RETRIES)
+        {
+            log.Warning($"[NavigationMoveExecutor] 在 {currentPos:f2} 附近反复重算超过 {MAX_STUCK_RETRIES} 次，停止导航: {reason}");
+            StopInternal(NavigationPlanState.StuckAborted);
+            return;
+        }
+
         var target          = activePath.RequestedDestination;
         var tol             = activePath.DestinationTolerance;
         var fly             = activePath.RequestedMode == NavigationMode.Flight;
@@ -2340,6 +2353,26 @@ public sealed class NavigationMoveExecutor
         pendingRepathCancelSource = new();
         pendingIsRepath           = true;
         pendingPlanTask           = navigationService.PlanHybridAsync(request, pendingRepathCancelSource.Token);
+    }
+
+    private int CountRepathAtSpot
+    (
+        Vector3 position
+    )
+    {
+        for (var i = 0; i < repathSpots.Count; ++i)
+        {
+            var spot = repathSpots[i];
+
+            if (Vector3.DistanceSquared(spot.Position, position) > REPATH_SPOT_RADIUS_SQ)
+                continue;
+
+            repathSpots[i] = spot with { Count = spot.Count + 1 };
+            return spot.Count + 1;
+        }
+
+        repathSpots.Add((position, 1));
+        return 1;
     }
 
     private void ResetStuckClock
