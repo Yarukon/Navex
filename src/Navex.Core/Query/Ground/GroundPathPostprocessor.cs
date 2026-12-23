@@ -35,6 +35,15 @@ internal static class GroundPathPostprocessor
     private const float SIMPLIFY_CLEARANCE_TOLERANCE    = 0.08f;
     private const float SIMPLIFY_AVOIDANCE_TOLERANCE    = 0.05f;
 
+    private const float CORNER_CLUSTER_RADIUS         = 1.5f;
+    private const float CORNER_RELAX_TARGET_CLEARANCE = 1.10f;
+    private const float CORNER_RELAX_TOLERANCE        = 0.03f;
+    private const float CORNER_RELAX_MAX_STEP         = 0.50f;
+    private const float CORNER_RELAX_MIN_STEP         = 0.06f;
+    private const float CORNER_RELAX_MIN_GAIN         = 0.04f;
+    private const int   CORNER_RELAX_MAX_PASSES       = 3;
+    private const int   CORNER_RELAX_MAX_MOVES        = 4;
+
     private const int   WALL_SCAN_DIRECTION_COUNT                                = 24;
     private const float WALL_SCAN_RADIUS                                         = 2.2f;
     private const float WALL_PUSH_TARGET_CLEARANCE                               = 0.90f;
@@ -191,6 +200,10 @@ internal static class GroundPathPostprocessor
         var corners = BuildPushedCorners(mesh, query, straightPath, count, corridorArr, avoidance, cancel);
 
         // 阶段 3：推出后前后双向 3~4 点拉直简化（密采样 + 跳过拐点投影墙距守卫）
+        corners = SimplifyGroundCorners(mesh, query, corners, avoidance, cancel);
+
+        // 拐点逐步移离最近边缘，再拉直一次以合并挤在一起的拐点
+        corners = RelaxCornerClearance(mesh, query, corners, avoidance, cancel);
         corners = SimplifyGroundCorners(mesh, query, corners, avoidance, cancel);
 
         // 阶段 4：对拉直后的普通地面长直线段递归采样墙距并向外侧推兜底
@@ -493,7 +506,9 @@ internal static class GroundPathPostprocessor
 
             if (distance > 0f && i > 0 && i + 1 < count)
             {
-                var maxPush = MaxLateralOffset(straightPath[i - 1].pos.ToSystem(), position, straightPath[i + 1].pos.ToSystem());
+                var before  = FindClusterNeighbor(straightPath, areas, count, i, -1);
+                var after   = FindClusterNeighbor(straightPath, areas, count, i, 1);
+                var maxPush = MaxLateralOffset(straightPath[before].pos.ToSystem(), position, straightPath[after].pos.ToSystem());
 
                 if (distance > maxPush)
                 {
@@ -600,6 +615,28 @@ internal static class GroundPathPostprocessor
             return false;
 
         return true;
+    }
+
+    /// <summary>
+    ///     沿给定方向跳过同一弯内的密集拐点，返回弯外第一个拐点的索引。
+    /// </summary>
+    private static int FindClusterNeighbor
+    (
+        DtStraightPath[] straightPath,
+        NavmeshArea[]    areas,
+        int              count,
+        int              index,
+        int              direction
+    )
+    {
+        var position = straightPath[index].pos.ToSystem();
+        var neighbor = index + direction;
+
+        while (HorizontalLength(straightPath[neighbor].pos.ToSystem() - position) < CORNER_CLUSTER_RADIUS &&
+               CanPushCorner(straightPath, areas, count, neighbor))
+            neighbor += direction;
+
+        return neighbor;
     }
 
     private static Vector3 ValidatePushedCorner
@@ -1775,6 +1812,133 @@ internal static class GroundPathPostprocessor
     #endregion
 
     #region 阶段 3：推出后双向拉直简化
+
+    /// <summary>
+    ///     将普通地面拐点逐步移离最近边缘，窄走廊内收敛到大致居中。
+    /// </summary>
+    private static List<GroundCorner> RelaxCornerClearance
+    (
+        DtNavMesh            mesh,
+        DtNavMeshQuery       query,
+        List<GroundCorner>   corners,
+        AvoidanceConstraint? avoidance,
+        CancellationToken    cancel
+    )
+    {
+        var result = new List<GroundCorner>(corners);
+
+        for (var pass = 0; pass < CORNER_RELAX_MAX_PASSES; ++pass)
+        {
+            var moved = false;
+
+            for (var i = 1; i < result.Count - 1; ++i)
+            {
+                cancel.ThrowIfCancellationRequested();
+
+                if (!IsOrdinaryGroundCorner(result[i - 1])                    ||
+                    !IsOrdinaryGroundCorner(result[i])                        ||
+                    !IsOrdinaryGroundCorner(result[i + 1])                    ||
+                    !TryLocateSurface(query, result[i - 1], out var previous) ||
+                    !TryLocateSurface(query, result[i],     out var current)  ||
+                    !TryLocateSurface(query, result[i + 1], out var next))
+                    continue;
+
+                var relaxed = false;
+
+                for (var move = 0; move < CORNER_RELAX_MAX_MOVES; ++move)
+                {
+                    if (!TryRelaxCornerOnce(mesh, query, previous, current, next, avoidance, out var shifted))
+                        break;
+
+                    current = shifted;
+                    relaxed = true;
+                }
+
+                if (!relaxed)
+                    continue;
+
+                result[i] = result[i] with { Position = current.Position.ToSystem(), PolyRef = current.Poly };
+                moved     = true;
+            }
+
+            if (!moved)
+                break;
+        }
+
+        return result;
+    }
+
+    private static bool TryRelaxCornerOnce
+    (
+        DtNavMesh            mesh,
+        DtNavMeshQuery       query,
+        SurfacePoint         previous,
+        SurfacePoint         current,
+        SurfacePoint         next,
+        AvoidanceConstraint? avoidance,
+        out SurfacePoint     shifted
+    )
+    {
+        shifted = current;
+
+        if (query.FindDistanceToWall(current.Poly, current.Position, CORNER_RELAX_TARGET_CLEARANCE, GroundOnlyFilter, out var clearance, out var wall, out _).Failed() ||
+            clearance >= CORNER_RELAX_TARGET_CLEARANCE - CORNER_RELAX_TOLERANCE)
+            return false;
+
+        var away = new Vector2(current.Position.X - wall.X, current.Position.Z - wall.Z);
+
+        // 拐点正好压在边缘上时没有法向，改为朝弯的外侧移动
+        if (away.LengthSquared() <= WALL_SCAN_MIN_VECTOR_SQ)
+        {
+            away = new
+            (
+                current.Position.X - ((previous.Position.X + next.Position.X) * 0.5f),
+                current.Position.Z - ((previous.Position.Z + next.Position.Z) * 0.5f)
+            );
+        }
+
+        if (away.LengthSquared() <= WALL_SCAN_MIN_VECTOR_SQ)
+            return false;
+
+        away = Vector2.Normalize(away);
+
+        for (var step = MathF.Min(CORNER_RELAX_TARGET_CLEARANCE - clearance, CORNER_RELAX_MAX_STEP); step >= CORNER_RELAX_MIN_STEP; step *= 0.5f)
+        {
+            var candidate = current.Position + new RcVec3f(away.X * step, 0f, away.Y * step);
+
+            if (!TraceGround(mesh, query, current, candidate, out var surface) ||
+                IsCloserInsideAvoidance(avoidance, current.Position.ToSystem(), surface.Position.ToSystem()))
+                continue;
+
+            if (query.FindDistanceToWall(surface.Poly, surface.Position, CORNER_RELAX_TARGET_CLEARANCE, GroundOnlyFilter, out var improved, out _, out _).Failed() ||
+                improved < clearance + CORNER_RELAX_MIN_GAIN)
+                continue;
+
+            if (!CanWalkBetween(mesh, query, previous, surface) ||
+                !CanWalkBetween(mesh, query, surface,  next))
+                continue;
+
+            shifted = surface;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsCloserInsideAvoidance
+    (
+        AvoidanceConstraint? avoidance,
+        Vector3              from,
+        Vector3              to
+    )
+    {
+        if (avoidance is not { IsActive: true } avoid)
+            return false;
+
+        var distSq = Vector3.DistanceSquared(to, avoid.Center);
+        return distSq < avoid.Radius * avoid.Radius &&
+               distSq < Vector3.DistanceSquared(from, avoid.Center);
+    }
 
     private static List<GroundCorner> SimplifyGroundCorners
     (

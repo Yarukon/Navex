@@ -1,11 +1,14 @@
 using System.Numerics;
+using DotRecast.Detour;
 using Navex.Core.Build;
 using Navex.Core.Build.Enums;
 using Navex.Core.Build.Flight;
 using Navex.Core.Build.Ground;
+using Navex.Core.Build.Ground.Enums;
 using Navex.Core.Build.Models;
 using Navex.Core.Data;
 using Navex.Core.Data.Ground;
+using Navex.Core.Extensions;
 using Navex.Core.Geometry;
 using Navex.Core.Navigation.Enums;
 using Navex.Core.Plan;
@@ -1578,6 +1581,46 @@ public sealed class NavigationEngineTests
         finally
         {
             ledgeData.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundPlannerPushesClusteredCorridorCornersAwayFromWalls()
+    {
+        // L-shaped corridor whose inner corner is stepped, so the funnel emits two corners under a metre apart.
+        var scene = new BuildScene();
+        scene.Meshes.Add("floor",      CreateBoxMesh(MeshType.FileMesh, new(2f, -1f, 2f), new(30f, 0f, 30f), 0x7005UL));
+        scene.Meshes.Add("inner",      CreateBoxMesh(MeshType.FileMesh, new(2f, 0f, 10f), new(14f, 4f, 30f), 0x7005UL));
+        scene.Meshes.Add("inner-step", CreateBoxMesh(MeshType.FileMesh, new(14f, 0f, 10.5f), new(14.5f, 4f, 30f), 0x7005UL));
+        scene.Meshes.Add("outer-low",  CreateBoxMesh(MeshType.FileMesh, new(2f, 0f, 2f), new(30f, 4f, 6f), 0x7005UL));
+        scene.Meshes.Add("outer-side", CreateBoxMesh(MeshType.FileMesh, new(19f, 0f, 2f), new(30f, 4f, 30f), 0x7005UL));
+
+        var data = new GroundNavBuilder().Build
+        (
+            "test-clustered-corners",
+            scene,
+            new Navex.Core.Build.Abstractions.GroundBuildOptions { GenerateDropDownLinks = false, GenerateUpwardJumpLinks = false }
+        );
+
+        try
+        {
+            var path = new GroundPlanner().Plan(data, LogicalLinkSet.Empty, new(new(4f, 0f, 9f), new(16f, 0f, 27f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.True(path.Steps.Count >= 2);
+
+            var query  = new DtNavMeshQuery(data.Mesh);
+            var filter = new DtQueryDefaultFilter((int)NavmeshPolyFlags.Ground, (int)NavmeshPolyFlags.Unreachable, []);
+
+            foreach (var step in path.Steps.Take(path.Steps.Count - 1))
+            {
+                query.FindNearestPoly(step.End.ToRecast(), new(0.5f, 1f, 0.5f), filter, out var polyRef, out var point, out _);
+                query.FindDistanceToWall(polyRef, point, 3f, filter, out var clearance, out _, out _);
+                Assert.True(clearance >= 0.9f, $"Corner {step.End:F2} is only {clearance:F2}m from the navmesh edge");
+            }
+        }
+        finally
+        {
+            data.Release();
         }
     }
 
