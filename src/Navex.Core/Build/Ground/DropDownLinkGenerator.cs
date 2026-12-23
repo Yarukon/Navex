@@ -128,8 +128,9 @@ internal static class DropDownLinkGenerator
 
             for (var j = 0; j < vertCount; ++j)
             {
-                // Skip interior shared edges and tile-border portal edges (0x8000 | side).
-                if (pmesh.polys[p + nvp + j] != RcRecast.RC_MESH_NULL_IDX)
+                // Skip interior shared edges. A portal edge (0x8000 | side) may still be a ledge ending at the tile
+                // border; when ground continues in the next tile the checks below reject it.
+                if ((pmesh.polys[p + nvp + j] & 0x8000) == 0)
                     continue;
 
                 var va = pmesh.polys[p + j] * 3;
@@ -434,10 +435,7 @@ internal static class DropDownLinkGenerator
         lipY         = startY;
         dropEdgeStep = -1;
 
-        var cs     = chf.cs;
-        var border = chf.borderSize;
-        var maxX   = chf.width  - border;
-        var maxZ   = chf.height - border;
+        var cs = chf.cs;
 
         for (var step = 1; step <= maxLipSteps; ++step)
         {
@@ -446,8 +444,8 @@ internal static class DropDownLinkGenerator
             var cx = WorldToCell(wx, chf.bmin.X, invCs);
             var cz = WorldToCell(wz, chf.bmin.Z, invCs);
 
-            if (cx < border || cx >= maxX ||
-                cz < border || cz >= maxZ)
+            if (cx < 0 || cx >= chf.width ||
+                cz < 0 || cz >= chf.height)
                 return false;
 
             if (step == 1 && cx == startCellX && cz == startCellZ)
@@ -614,9 +612,6 @@ internal static class DropDownLinkGenerator
 
         var cs        = chf.cs;
         var ch        = chf.ch;
-        var border    = chf.borderSize;
-        var maxX      = chf.width  - border;
-        var maxZ      = chf.height - border;
         var maxStep   = lipStep + maxAirSteps;
         var bestScore = float.MaxValue;
         var found     = false;
@@ -628,8 +623,8 @@ internal static class DropDownLinkGenerator
             var nx = WorldToCell(wx, chf.bmin.X, invCs);
             var nz = WorldToCell(wz, chf.bmin.Z, invCs);
 
-            if (nx < border || nx >= maxX ||
-                nz < border || nz >= maxZ)
+            if (nx < 0 || nx >= chf.width ||
+                nz < 0 || nz >= chf.height)
                 break;
 
             var              airDist = (step - lipStep) * cs;

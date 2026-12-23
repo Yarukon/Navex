@@ -64,6 +64,9 @@ public sealed class GroundNavBuilder : IGroundBuilder
 
     private const float TILE_WORLD_SIZE = 64f;
 
+    // Links may land in the neighbouring tile, so each tile also rasterises this far beyond its own area.
+    private const float LINK_BORDER_WORLD_SIZE = 3.5f;
+
     private const int REGION_MIN_AREA = 48;
 
     private const int REGION_MERGE_AREA = 400;
@@ -665,6 +668,24 @@ public sealed class GroundNavBuilder : IGroundBuilder
         );
     }
 
+    /// <summary>
+    ///     Detour budgets two links per off-mesh start, but one landing in another tile needs a third.
+    /// </summary>
+    private static void ReserveCrossTileLinks
+    (
+        DtMeshData? meshData
+    )
+    {
+        if (meshData?.offMeshCons == null)
+            return;
+
+        for (var i = 0; i < meshData.header.offMeshConCount; ++i)
+        {
+            if (meshData.offMeshCons[i].side != 0xff)
+                meshData.header.maxLinkCount++;
+        }
+    }
+
     internal static TileGridSpec CreateGridSpec()
     {
         var tilesPerAxis         = Math.Max(1, (int)MathF.Ceiling(WorldBounds.EXTENT / TILE_WORLD_SIZE));
@@ -675,7 +696,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
         var maxSmoothSlopeStepVoxels = (int)MathF.Ceiling(CELL_SIZE * MathF.Tan(WorldCharacterPhysics.MAX_WALKABLE_SLOPE_DEG * (MathF.PI / 180f)) / CELL_HEIGHT);
         var maxGentleRampStepVoxels  = (int)MathF.Ceiling(CELL_SIZE * MathF.Tan(38f * (MathF.PI / 180f)) / CELL_HEIGHT);
         var normalCos                = MathF.Cos(WorldCharacterPhysics.MAX_WALKABLE_SLOPE_DEG * (MathF.PI / 180f));
-        var borderSizeVoxels         = 3 + walkableRadiusVoxels;
+        var borderSizeVoxels         = Math.Max(3 + walkableRadiusVoxels, (int)MathF.Ceiling(LINK_BORDER_WORLD_SIZE / CELL_SIZE));
         var borderSizeWorld          = borderSizeVoxels * CELL_SIZE;
         var tileSizeVoxels           = (int)MathF.Ceiling(tileWorldSize / CELL_SIZE) + (2 * borderSizeVoxels);
 
@@ -1104,6 +1125,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
 
         var detourStart = Stopwatch.GetTimestamp();
         var meshData    = DtNavMeshBuilder.CreateNavMeshData(createParams);
+        ReserveCrossTileLinks(meshData);
         var detourEnd   = Stopwatch.GetTimestamp();
         var timings = new TileTimings
         (

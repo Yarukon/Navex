@@ -1525,6 +1525,56 @@ public sealed class NavigationEngineTests
         }
     }
 
+    [Theory]
+    [InlineData(0f, false)]
+    [InlineData(0f, true)]
+    [InlineData(-0.5f, false)]
+    [InlineData(0.5f, false)]
+    [InlineData(1.5f, true)]
+    [InlineData(-1.5f, false)]
+    [InlineData(30f, false)] // tile interior, for reference
+    public void GroundNavBuilderLinksLedgesAcrossTileBorders(float edge, bool alongZ)
+    {
+        // Tile borders lie on multiples of 64m; the ledge runs parallel to one.
+        const float LEDGE_HEIGHT = 1.2f;
+        var scene = new BuildScene();
+        scene.Meshes.Add("upper", CreateBoxMesh(MeshType.FileMesh, Place(edge - 12f, -1f, 10f), Place(edge, LEDGE_HEIGHT, 34f), 0x7005UL));
+        scene.Meshes.Add("lower", CreateBoxMesh(MeshType.FileMesh, Place(edge, -1f, 10f), Place(edge + 12f, 0f, 34f), 0x7005UL));
+
+        var data = new GroundNavBuilder().Build("test-tile-border-links", scene, new());
+
+        try
+        {
+            // A 24m ledge sampled every 1.5m; interior ledges of this size yield well over 10 of each.
+            Assert.True(data.GeneratedDropDownLinkCount    >= 10, $"drop links: {data.GeneratedDropDownLinkCount}");
+            Assert.True(data.GeneratedUpwardJumpLinkCount >= 10, $"jump links: {data.GeneratedUpwardJumpLinkCount}");
+            Assert.True(data.GeneratedUpwardJumpLinkCount <= 30, $"duplicated jump links: {data.GeneratedUpwardJumpLinkCount}");
+
+            var upper = Place(edge - 6f, LEDGE_HEIGHT, 22f);
+            var lower = Place(edge + 6f, 0f, 22f);
+            var down  = new GroundPlanner().Plan(data, LogicalLinkSet.Empty, new(upper, lower));
+            var up    = new GroundPlanner().Plan(data, LogicalLinkSet.Empty, new(lower, upper));
+
+            Assert.Equal(PathfindStatus.Complete, down.Status);
+            Assert.Single(down.Steps, step => step.Action == NavigationActionKind.Drop);
+            Assert.Equal(PathfindStatus.Complete, up.Status);
+            var jump = Assert.Single(up.Steps, step => step.Action == NavigationActionKind.Jump);
+
+            // The jump must head straight across the ledge.
+            var dir = Vector3.Normalize((jump.End - jump.Start) with { Y = 0f });
+            Assert.True(Vector3.Dot(dir, Place(-1f, 0f, 0f)) > 0.95f, $"jump direction {dir:F2}");
+        }
+        finally
+        {
+            data.Release();
+        }
+
+        return;
+
+        Vector3 Place(float across, float y, float along) =>
+            alongZ ? new(along, y, across) : new(across, y, along);
+    }
+
     [Fact]
     public void GroundNavBuilderRejectsWideChasmUpwardJumpLinks()
     {

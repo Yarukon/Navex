@@ -54,6 +54,11 @@ internal static class UpwardJumpLinkGenerator
 
     private const int MAX_CANDIDATES = MAX_BACK_STEPS + 1;
 
+    // The outermost cells lose their walkable area to erosion and median filtering.
+    private const int BORDER_UNRELIABLE_CELLS = 3;
+
+    private const float BORDER_LINK_SPACING = 1.4f;
+
     private static readonly float[] StartProbeOffsets = [0.5f, 1.0f, 0.25f, 1.5f];
 
     public static List<UpwardJumpLink> Generate
@@ -125,8 +130,9 @@ internal static class UpwardJumpLinkGenerator
 
             for (var j = 0; j < vertCount; ++j)
             {
-                // Skip interior shared edges and tile-border portal edges (0x8000 | side).
-                if (pmesh.polys[p + nvp + j] != RcRecast.RC_MESH_NULL_IDX)
+                // Skip interior shared edges. A portal edge (0x8000 | side) may still be a ledge ending at the tile
+                // border; when ground continues in the next tile the checks below reject it.
+                if ((pmesh.polys[p + nvp + j] & 0x8000) == 0)
                     continue;
 
                 var va = pmesh.polys[p + j] * 3;
@@ -252,7 +258,182 @@ internal static class UpwardJumpLinkGenerator
             }
         }
 
+        AppendLinksLandingInBorder
+        (
+            shf,
+            chf,
+            maxGapSteps,
+            walkableClimbVoxels,
+            minJumpVoxels,
+            maxJumpVoxels,
+            clearanceVoxels,
+            footMarginVoxels,
+            results
+        );
+
         return results;
+    }
+
+    /// <summary>
+    ///     Adds jumps that take off in this tile but land on a ledge in the neighbouring one.
+    ///     A link must be stored in its takeoff tile, and polygon edges only cover ledges of the own tile.
+    /// </summary>
+    private static void AppendLinksLandingInBorder
+    (
+        RcHeightfield        shf,
+        RcCompactHeightfield chf,
+        int                  maxGapSteps,
+        int                  walkableClimbVoxels,
+        int                  minJumpVoxels,
+        int                  maxJumpVoxels,
+        int                  clearanceVoxels,
+        int                  footMarginVoxels,
+        List<UpwardJumpLink> results
+    )
+    {
+        var cs          = chf.cs;
+        var ch          = chf.ch;
+        var invCs       = 1.0f / cs;
+        var firstBorder = results.Count;
+
+        for (var z = BORDER_UNRELIABLE_CELLS; z < chf.height - BORDER_UNRELIABLE_CELLS; ++z)
+        {
+            for (var x = BORDER_UNRELIABLE_CELLS; x < chf.width - BORDER_UNRELIABLE_CELLS; ++x)
+            {
+                if (IsInsideTile(chf, x, z))
+                    continue;
+
+                ref readonly var cell = ref chf.cells[(z * chf.width) + x];
+
+                for (int i = cell.index, end = cell.index + cell.count; i < end; ++i)
+                {
+                    if (chf.areas[i] != (int)NavmeshArea.Ground)
+                        continue;
+
+                    var landY = chf.spans[i].y;
+
+                    if (chf.spans[i].h < clearanceVoxels ||
+                        !TryResolveLedgeNormal(chf, x, z, landY, walkableClimbVoxels, clearanceVoxels, out var outX, out var outZ))
+                        continue;
+
+                    var landWx = chf.bmin.X + ((x + 0.5f) * cs);
+                    var landWz = chf.bmin.Z + ((z + 0.5f) * cs);
+                    var target = new Vector3(landWx, chf.bmin.Y + (landY * ch), landWz);
+
+                    if (HasNearbyLink(results, firstBorder, target, outX, outZ))
+                        continue;
+
+                    if (!TryFindBestTakeoffFromUpperEdge
+                        (
+                            shf,
+                            chf,
+                            landWx,
+                            landWz,
+                            x,
+                            z,
+                            landY,
+                            outX,
+                            outZ,
+                            -outX,
+                            -outZ,
+                            outZ,
+                            -outX,
+                            invCs,
+                            maxGapSteps,
+                            walkableClimbVoxels,
+                            minJumpVoxels,
+                            maxJumpVoxels,
+                            clearanceVoxels,
+                            footMarginVoxels,
+                            out var takeoffWx,
+                            out var takeoffWz,
+                            out var takeoffY
+                        ))
+                        continue;
+
+                    results.Add(new(new(takeoffWx, chf.bmin.Y + (takeoffY * ch), takeoffWz), target));
+                }
+            }
+        }
+    }
+
+    private static bool IsInsideTile
+    (
+        RcCompactHeightfield chf,
+        int                  x,
+        int                  z
+    ) =>
+        x >= chf.borderSize && x < chf.width  - chf.borderSize &&
+        z >= chf.borderSize && z < chf.height - chf.borderSize;
+
+    /// <summary>
+    ///     Resolves the outward direction of a walkable cell on a ledge at least three cells long.
+    /// </summary>
+    private static bool TryResolveLedgeNormal
+    (
+        RcCompactHeightfield chf,
+        int                  x,
+        int                  z,
+        int                  y,
+        int                  maxDelta,
+        int                  clearanceVoxels,
+        out float            outX,
+        out float            outZ
+    )
+    {
+        outX = 0f;
+        outZ = 0f;
+
+        for (var dz = -2; dz <= 2; ++dz)
+        {
+            for (var dx = -2; dx <= 2; ++dx)
+            {
+                if ((dx == 0 && dz == 0) || IsLedgeGround(dx, dz))
+                    continue;
+
+                var weight = 1f / ((dx * dx) + (dz * dz));
+                outX += dx * weight;
+                outZ += dz * weight;
+            }
+        }
+
+        var length = MathF.Sqrt((outX * outX) + (outZ * outZ));
+
+        if (length < 0.5f)
+            return false;
+
+        outX /= length;
+        outZ /= length;
+
+        var stepX = (int)MathF.Round(outX);
+        var stepZ = (int)MathF.Round(outZ);
+        return !IsLedgeGround(stepX, stepZ)  &&
+               IsLedgeGround(-stepZ, stepX) &&
+               IsLedgeGround(stepZ, -stepX);
+
+        bool IsLedgeGround(int dx, int dz) =>
+            TryFindMatchingSpan(chf, x + dx, z + dz, (int)NavmeshArea.Ground, y, maxDelta, clearanceVoxels, out _);
+    }
+
+    private static bool HasNearbyLink
+    (
+        List<UpwardJumpLink> links,
+        int                  firstIndex,
+        Vector3              landing,
+        float                outX,
+        float                outZ
+    )
+    {
+        for (var i = firstIndex; i < links.Count; ++i)
+        {
+            var link = links[i];
+
+            if (Vector3.DistanceSquared(link.End, landing) < BORDER_LINK_SPACING * BORDER_LINK_SPACING &&
+                ((link.Start.X - link.End.X) * outX) + ((link.Start.Z - link.End.Z) * outZ) > 0f)
+                return true;
+        }
+
+        return false;
     }
 
     private static bool TryResolveBoundaryStart
@@ -411,11 +592,8 @@ internal static class UpwardJumpLinkGenerator
         takeoffWz = 0f;
         takeoffY  = 0;
 
-        var cs     = chf.cs;
-        var ch     = chf.ch;
-        var border = chf.borderSize;
-        var maxX   = chf.width  - border;
-        var maxZ   = chf.height - border;
+        var cs = chf.cs;
+        var ch = chf.ch;
 
         // Phase 1: Find the first valid lower walkable edge within MAX_UNWALKABLE_GAP_DIST.
         var lowerEdgeStep = -1;
@@ -429,8 +607,8 @@ internal static class UpwardJumpLinkGenerator
             var tx = WorldToCell(wx, chf.bmin.X, invCs);
             var tz = WorldToCell(wz, chf.bmin.Z, invCs);
 
-            if (tx < border || tx >= maxX ||
-                tz < border || tz >= maxZ)
+            if (tx < 0 || tx >= chf.width ||
+                tz < 0 || tz >= chf.height)
                 break;
 
             if (step == 1 && tx == landCellX && tz == landCellZ)
@@ -493,8 +671,8 @@ internal static class UpwardJumpLinkGenerator
                 var tx    = WorldToCell(curWx, chf.bmin.X, invCs);
                 var tz    = WorldToCell(curWz, chf.bmin.Z, invCs);
 
-                if (tx < border || tx >= maxX ||
-                    tz < border || tz >= maxZ)
+                if (tx < 0 || tx >= chf.width ||
+                    tz < 0 || tz >= chf.height)
                     break;
 
                 ref readonly var cell      = ref chf.cells[(tz * chf.width) + tx];
@@ -619,7 +797,9 @@ internal static class UpwardJumpLinkGenerator
             takeoffWx = candWx;
             takeoffWz = candWz;
             takeoffY  = cand.Y;
-            return true;
+
+            // The link belongs to the tile it takes off in; the neighbour generates it otherwise.
+            return IsInsideTile(chf, WorldToCell(candWx, chf.bmin.X, invCs), WorldToCell(candWz, chf.bmin.Z, invCs));
         }
 
         return false;
@@ -644,11 +824,8 @@ internal static class UpwardJumpLinkGenerator
         int                  footMarginVoxels
     )
     {
-        var cs     = chf.cs;
-        var ch     = chf.ch;
-        var border = chf.borderSize;
-        var maxX   = chf.width  - border;
-        var maxZ   = chf.height - border;
+        var cs = chf.cs;
+        var ch = chf.ch;
 
         for (var k = 1; k <= totalSteps; ++k)
         {
@@ -657,8 +834,8 @@ internal static class UpwardJumpLinkGenerator
             var cx = WorldToCell(wx, chf.bmin.X, invCs);
             var cz = WorldToCell(wz, chf.bmin.Z, invCs);
 
-            if (cx < border || cx >= maxX ||
-                cz < border || cz >= maxZ)
+            if (cx < 0 || cx >= chf.width ||
+                cz < 0 || cz >= chf.height)
                 return false;
 
             var elapsedTime = (k * cs) / horizontalSpeed;
