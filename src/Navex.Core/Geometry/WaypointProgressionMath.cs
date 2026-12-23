@@ -1,5 +1,8 @@
 using System.Numerics;
+using Navex.Core.Data;
+using Navex.Core.Navigation.Enums;
 using Navex.Core.Plan;
+using Navex.Core.Query;
 using Navex.Core.World;
 
 namespace Navex.Core.Geometry;
@@ -110,6 +113,32 @@ public static class WaypointProgressionMath
         }
 
         return false;
+    }
+
+    /// <summary>
+    ///     Whether a ground step counts as passed although its end was not touched.
+    /// </summary>
+    public static bool CanSkipGroundStep
+    (
+        IGroundSpatialQuery groundQuery,
+        GroundNavData?      ground,
+        Vector3             currentPosition,
+        NavigationStep      step,
+        NavigationStep      nextStep
+    )
+    {
+        if (MathF.Abs(step.End.Y - currentPosition.Y) > 1.5f)
+            return false;
+
+        var isDrop = step.Action == NavigationActionKind.Drop;
+
+        if (!HasPassedJumpLanding(currentPosition, step.Start, step.End, nextStep.End, isDrop ? 4.0f : 3.0f, isDrop ? 1.5f : 1.2f))
+            return false;
+
+        // Skipping walks straight to the next end, which can lie behind the corner this step goes around.
+        return nextStep.Action != NavigationActionKind.Walk ||
+               ground          == null                      ||
+               groundQuery.HasLineOfSight(ground, currentPosition, nextStep.End);
     }
 
     public static bool IsPastStepEndXZ

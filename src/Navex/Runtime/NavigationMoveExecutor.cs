@@ -27,6 +27,7 @@ public sealed class NavigationMoveExecutor
     GameWorldState      worldState,
     GameControlService  gameControl,
     MovementInputHook   movement,
+    IGroundSpatialQuery groundQuery,
     ICondition          condition,
     IPluginLog          log
 ) : IDisposable
@@ -895,7 +896,7 @@ public sealed class NavigationMoveExecutor
             NavigationActionKind.Teleport   => IsTransferStepReached(step, currentPos, tolerance),
             NavigationActionKind.ClientPath => IsTransferStepReached(step, currentPos, tolerance),
             _                               => !(isFinalStep && IsFlying && !IsWaterSurfacePoint(step.End)) &&
-                                               IsGroundStepReached(step, currentPos, prevPos, tolerance, isFinalStep, nextStepEnd)
+                                               IsGroundStepReached(step, stepIndex, currentPos, prevPos, tolerance, isFinalStep)
         };
     }
 
@@ -1118,40 +1119,21 @@ public sealed class NavigationMoveExecutor
         );
     }
 
-    private static bool IsGroundStepReached
+    private bool IsGroundStepReached
     (
         NavigationStep step,
+        int            stepIndex,
         Vector3        currentPos,
         Vector3        prevPos,
         float          tolerance,
-        bool           isFinalStep,
-        Vector3?       nextStepEnd,
-        float?         overrideMaxForwardOvershoot = null,
-        float?         overrideMaxLateralError     = null
+        bool           isFinalStep
     )
     {
         if (IsHorizontalReached(currentPos, prevPos, step.End, tolerance, 1.2f))
             return true;
 
-        if (isFinalStep)
-            return false;
-
-        var dy = MathF.Abs(step.End.Y - currentPos.Y);
-
-        if (dy > 1.5f)
-            return false;
-
-        var maxForwardOvershoot = overrideMaxForwardOvershoot ?? (step.Action == NavigationActionKind.Drop ? 4.0f : 3.0f);
-        var maxLateralError     = overrideMaxLateralError     ?? (step.Action == NavigationActionKind.Drop ? 1.5f : 1.2f);
-        return WaypointProgressionMath.HasPassedJumpLanding
-        (
-            currentPos,
-            step.Start,
-            step.End,
-            nextStepEnd,
-            maxForwardOvershoot,
-            maxLateralError
-        );
+        return !isFinalStep &&
+               WaypointProgressionMath.CanSkipGroundStep(groundQuery, dataStore.Current?.Ground, currentPos, step, activePath!.Steps[stepIndex + 1]);
     }
 
     private static bool IsHorizontalReached

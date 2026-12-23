@@ -1933,6 +1933,33 @@ public sealed class NavigationEngineTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GroundStepIsNotSkippedWhenTheNextEndIsBehindAnObstacle
+    (
+        bool hasWall
+    )
+    {
+        var scene = CreateOpenGround();
+
+        if (hasWall)
+            scene.Meshes.Add("wall", CreateBoxMesh(MeshType.FileMesh, new(1f, -1f, 0.6f), new(6f, 3f, 0.7f), 0x7005UL));
+
+        var data = new GroundNavBuilder().Build("test-skip-step", scene, new() { GenerateDropDownLinks = false, GenerateUpwardJumpLinks = false });
+
+        try
+        {
+            var corner = new NavigationStep(NavigationActionKind.Walk, new(1.7f, 0f, 1.5f), Vector3.Zero, 0.25f);
+            var next   = new NavigationStep(NavigationActionKind.Walk, Vector3.Zero, new(3.4f, 0f, 0f), 0.25f);
+            Assert.Equal(!hasWall, WaypointProgressionMath.CanSkipGroundStep(new GroundSpatialQuery(), data, new(1.7f, 0f, 1.4f), corner, next));
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
     [Fact]
     public void WaypointProgressionMathJumpOvershootAvoidsBacktracking()
     {

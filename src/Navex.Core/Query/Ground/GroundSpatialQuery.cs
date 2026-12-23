@@ -228,6 +228,11 @@ public sealed class GroundSpatialQuery : IGroundSpatialQuery
             pathCount <= 0)
             return false;
 
-        return path[pathCount - 1] == toRef;
+        if (path[pathCount - 1] == toRef)
+            return true;
+
+        // A target on a shared edge can resolve to the polygon on the other side.
+        return query.ClosestPointOnPoly(path[pathCount - 1], endPos, out var closest, out _).Succeeded() &&
+               Vector3.DistanceSquared(closest.ToSystem(), endPos.ToSystem()) <= 0.1f * 0.1f;
     }
 }
