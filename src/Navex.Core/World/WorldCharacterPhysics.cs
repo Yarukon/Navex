@@ -36,6 +36,8 @@ public static class WorldCharacterPhysics
 
     public const float FLIGHT_HEAD_CLEARANCE = 1.55f;
 
+    public const float FLIGHT_SWIM_DEPTH = 0.50f;
+
     public const float FLIGHT_CAPSULE_BOTTOM_CENTER_Y = -FLIGHT_GROUND_CLEARANCE + FLIGHT_CAPSULE_RADIUS;
 
     public const float FLIGHT_CAPSULE_TOP_CENTER_Y = FLIGHT_HEAD_CLEARANCE - FLIGHT_CAPSULE_RADIUS;

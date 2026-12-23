@@ -6,6 +6,7 @@ using Navex.Core.Build.Enums;
 using Navex.Core.Build.Ground;
 using Navex.Core.Build.Models;
 using Navex.Core.Data.Flight;
+using Navex.Core.Data.Ground;
 using Navex.Core.Geometry;
 using Navex.Core.World;
 
@@ -19,13 +20,25 @@ internal static class FlightVoxelizer
 
     private const float VERTICAL_PADDING = 4f;
 
+    private const float SWIM_BARRIER_DROP = WorldCharacterPhysics.FLIGHT_SWIM_DEPTH + WorldCharacterPhysics.FLIGHT_GROUND_CLEARANCE;
+
     internal readonly record struct RegionJob
     (
         MeshPart     Part,
         MeshInstance Instance,
         AABB         WorldBounds,
-        Vector3[]?   PretransformedVertices = null
+        Vector3[]?   PretransformedVertices = null,
+        bool         HasWaterSurface        = false
     );
+
+    private enum WaterSurfaceKind
+    {
+        None,
+        SwimOnly,
+        DiveEntry
+    }
+
+    private const int DIVE_CELL_VOXELS = (int)(DiveLayerData.DEFAULT_CELL_SIZE / LEAF_CELL_SIZE);
 
     private readonly struct PrecomputedEdge
     {
@@ -453,8 +466,13 @@ internal static class FlightVoxelizer
                         worldBounds.Min.Z > maxPosZ)
                         continue;
 
-                    if (!HasSolidCandidate(part, instance))
+                    var hasWaterSurface = HasWaterSurface(part, instance);
+
+                    if (!hasWaterSurface && !HasSolidCandidate(part, instance))
                         continue;
+
+                    if (hasWaterSurface)
+                        worldBounds = new(worldBounds.Min - new Vector3(0f, SWIM_BARRIER_DROP, 0f), worldBounds.Max);
 
                     var minX = Math.Clamp((int)MathF.Floor((worldBounds.Min.X - spec.BoundsMin.X) * invX), 0, spec.L0CountX - 1);
                     var maxX = Math.Clamp((int)MathF.Floor((worldBounds.Max.X - spec.BoundsMin.X) * invX), 0, spec.L0CountX - 1);
@@ -476,7 +494,7 @@ internal static class FlightVoxelizer
                             pretransformed[i] = transform.TransformCoordinate(srcVerts[i]);
                     }
 
-                    var job = new RegionJob(part, instance, worldBounds, pretransformed);
+                    var job = new RegionJob(part, instance, worldBounds, pretransformed, hasWaterSurface);
 
                     for (var y = minY; y <= maxY; ++y)
                     {
@@ -524,6 +542,132 @@ internal static class FlightVoxelizer
         return false;
     }
 
+    private static bool HasWaterSurface
+    (
+        MeshPart     part,
+        MeshInstance instance
+    )
+    {
+        foreach (ref readonly var prim in part.PrimitiveSpan)
+        {
+            if (GetWaterSurfaceKind(prim, instance) != WaterSurfaceKind.None)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static WaterSurfaceKind GetWaterSurfaceKind
+    (
+        in Primitive prim,
+        MeshInstance instance
+    )
+    {
+        if ((instance.GetPrimitiveFlags(prim) & (PrimitiveFlags.WaterSurface | PrimitiveFlags.Ignore)) != PrimitiveFlags.WaterSurface)
+            return WaterSurfaceKind.None;
+
+        var material = (CollisionMaterialFlags)instance.GetEffectiveMaterial(prim);
+
+        if ((material & CollisionMaterialFlags.DiveEntry) != 0)
+            return WaterSurfaceKind.DiveEntry;
+
+        return (material & (CollisionMaterialFlags.SwimSurface | CollisionMaterialFlags.DiveExit)) == CollisionMaterialFlags.SwimSurface ?
+                   WaterSurfaceKind.SwimOnly :
+                   WaterSurfaceKind.None;
+    }
+
+    private static ReadOnlySpan<Vector3> GetWorldVertices
+    (
+        in RegionJob  job,
+        ref Vector3[] buffer
+    )
+    {
+        var vertices = job.Part.VertexSpan;
+
+        if (job.PretransformedVertices != null)
+            return job.PretransformedVertices;
+
+        if (job.Instance.WorldTransform.IsIdentity)
+            return vertices;
+
+        if (buffer.Length < vertices.Length)
+            buffer = new Vector3[Math.Max(vertices.Length, buffer.Length * 2)];
+
+        var transform = job.Instance.WorldTransform;
+
+        for (var i = 0; i < vertices.Length; ++i)
+            buffer[i] = transform.TransformCoordinate(vertices[i]);
+
+        return buffer.AsSpan(0, vertices.Length);
+    }
+
+    /// <summary>
+    ///     Returns one bit per region column inside a dive cell, using the same grid as <see cref="DiveLayerData" />, or null when there are none.
+    /// </summary>
+    private static ulong[]? CollectDiveColumns
+    (
+        ReadOnlySpan<RegionJob> jobs,
+        Vector3                 origin,
+        ref Vector3[]           worldVertsBuffer
+    )
+    {
+        const float CELL_SIZE  = DiveLayerData.DEFAULT_CELL_SIZE;
+        const int   CELL_COUNT = FlightVolume.REGION_VOXEL_DIM / DIVE_CELL_VOXELS;
+        const ulong CELL_BITS  = (1UL << DIVE_CELL_VOXELS) - 1;
+
+        ulong[]? columns = null;
+
+        foreach (ref readonly var job in jobs)
+        {
+            if (!job.HasWaterSurface)
+                continue;
+
+            var worldVerts = GetWorldVertices(job, ref worldVertsBuffer);
+
+            foreach (ref readonly var prim in job.Part.PrimitiveSpan)
+            {
+                if (GetWaterSurfaceKind(prim, job.Instance) != WaterSurfaceKind.DiveEntry)
+                    continue;
+
+                var v0   = worldVerts[prim.V1];
+                var v1   = worldVerts[prim.V2];
+                var v2   = worldVerts[prim.V3];
+                var min  = (Vector3.Min(v0, Vector3.Min(v1, v2)) - origin) / CELL_SIZE;
+                var max  = (Vector3.Max(v0, Vector3.Max(v1, v2)) - origin) / CELL_SIZE;
+                var minX = Math.Max(0,              (int)MathF.Floor(min.X));
+                var maxX = Math.Min(CELL_COUNT - 1, (int)MathF.Floor(max.X));
+                var minZ = Math.Max(0,              (int)MathF.Floor(min.Z));
+                var maxZ = Math.Min(CELL_COUNT - 1, (int)MathF.Floor(max.Z));
+
+                for (var z = minZ; z <= maxZ; ++z)
+                for (var x = minX; x <= maxX; ++x)
+                {
+                    var distSq = EvaluatePointToTriangle2D
+                    (
+                        v0.X, v0.Z,
+                        v1.X, v1.Z,
+                        v2.X, v2.Z,
+                        origin.X + ((x + 0.5f) * CELL_SIZE),
+                        origin.Z + ((z + 0.5f) * CELL_SIZE),
+                        out _,
+                        out _,
+                        out _
+                    );
+
+                    if (distSq > 1e-6f)
+                        continue;
+
+                    columns ??= new ulong[FlightVolume.REGION_VOXEL_DIM];
+
+                    for (var row = 0; row < DIVE_CELL_VOXELS; ++row)
+                        columns[(z * DIVE_CELL_VOXELS) + row] |= CELL_BITS << (x * DIVE_CELL_VOXELS);
+                }
+            }
+        }
+
+        return columns;
+    }
+
     private static RegionBuildResult BuildRegion
     (
         int             l0X,
@@ -555,6 +699,7 @@ internal static class FlightVoxelizer
         var capsuleRadius   = spec.CapsuleRadius;
         var capsuleRadiusSq = capsuleRadius * capsuleRadius;
         var jobSpan         = CollectionsMarshal.AsSpan(jobs);
+        var diveColumns     = CollectDiveColumns(jobSpan, origin, ref worldVertsBuffer);
 
         foreach (ref readonly var job in jobSpan)
         {
@@ -573,24 +718,7 @@ internal static class FlightVoxelizer
                 primitives.IsEmpty)
                 continue;
 
-            ReadOnlySpan<Vector3> worldVerts;
-
-            if (job.PretransformedVertices != null)
-                worldVerts = job.PretransformedVertices;
-            else if (job.Instance.WorldTransform.IsIdentity)
-                worldVerts = vertices;
-            else
-            {
-                if (worldVertsBuffer.Length < vertices.Length)
-                    worldVertsBuffer = new Vector3[Math.Max(vertices.Length, worldVertsBuffer.Length * 2)];
-
-                var transform = job.Instance.WorldTransform;
-
-                for (var i = 0; i < vertices.Length; ++i)
-                    worldVertsBuffer[i] = transform.TransformCoordinate(vertices[i]);
-
-                worldVerts = worldVertsBuffer.AsSpan(0, vertices.Length);
-            }
+            var worldVerts = GetWorldVertices(job, ref worldVertsBuffer);
 
             var hasMaterialMask = job.Instance.MaterialMask != 0;
             var forceClear      = job.Instance.ForceClearPrimFlags;
@@ -601,6 +729,16 @@ internal static class FlightVoxelizer
                 var v0 = worldVerts[prim.V1];
                 var v1 = worldVerts[prim.V2];
                 var v2 = worldVerts[prim.V3];
+
+                // Mounts cannot descend through water outside the dive cells.
+                var isSwimBarrier = job.HasWaterSurface && GetWaterSurfaceKind(prim, job.Instance) != WaterSurfaceKind.None;
+
+                if (isSwimBarrier)
+                {
+                    v0.Y -= SWIM_BARRIER_DROP;
+                    v1.Y -= SWIM_BARRIER_DROP;
+                    v2.Y -= SWIM_BARRIER_DROP;
+                }
 
                 var triMin = Vector3.Min(v0, Vector3.Min(v1, v2));
                 var triMax = Vector3.Max(v0, Vector3.Max(v1, v2));
@@ -617,7 +755,7 @@ internal static class FlightVoxelizer
                                 job.Instance.GetPrimitiveFlags(prim) :
                                 (prim.Flags & ~forceClear) | forceSet;
 
-                if ((flags & (PrimitiveFlags.Ignore | PrimitiveFlags.FlyThrough)) != 0)
+                if (!isSwimBarrier && (flags & (PrimitiveFlags.Ignore | PrimitiveFlags.FlyThrough)) != 0)
                     continue;
 
                 var minVx = Math.Clamp
@@ -736,6 +874,9 @@ internal static class FlightVoxelizer
                             );
 
                             if (distSqXZ > capsuleRadiusSq)
+                                continue;
+
+                            if (isSwimBarrier && diveColumns != null && (diveColumns[vz] & (1UL << vx)) != 0)
                                 continue;
 
                             if (isFlat)

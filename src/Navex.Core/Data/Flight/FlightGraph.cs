@@ -1,5 +1,7 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Navex.Core.Data.Ground;
 
 namespace Navex.Core.Data.Flight;
 
@@ -24,6 +26,8 @@ public sealed class FlightGraph
     private static readonly int[] NeighborDX = [1, -1, 0, 0, 0, 0];
     private static readonly int[] NeighborDY = [0, 0, 1, -1, 0, 0];
     private static readonly int[] NeighborDZ = [0, 0, 0, 0, 1, -1];
+
+    private readonly ConditionalWeakTable<DiveLayerData, int[]> surfaceComponents = [];
 
     public FlightNode[] Nodes { get; }
 
@@ -226,6 +230,56 @@ public sealed class FlightGraph
         (uint)nodeA              < (uint)Nodes.Length &&
         (uint)nodeB              < (uint)Nodes.Length &&
         Nodes[nodeA].ComponentId == Nodes[nodeB].ComponentId;
+
+    /// <summary>
+    ///     Checks connectivity without passing through the dive surface.
+    /// </summary>
+    public bool AreConnectedAboveSurface
+    (
+        DiveLayerData surface,
+        int           nodeA,
+        int           nodeB
+    )
+    {
+        var components = surfaceComponents.GetValue(surface, BuildSurfaceComponents);
+        return (uint)nodeA       < (uint)components.Length &&
+               (uint)nodeB       < (uint)components.Length &&
+               components[nodeA] == components[nodeB];
+    }
+
+    private int[] BuildSurfaceComponents
+    (
+        DiveLayerData surface
+    )
+    {
+        var components = new int[Nodes.Length];
+        var pending    = new Stack<int>();
+        var component  = 0;
+
+        for (var i = 0; i < Nodes.Length; ++i)
+        {
+            if (components[i] != 0)
+                continue;
+
+            components[i] = ++component;
+            pending.Push(i);
+
+            while (pending.TryPop(out var node))
+            {
+                foreach (ref readonly var portal in GetPortals(node))
+                {
+                    if (components[portal.TargetNodeIndex] != 0 ||
+                        surface.IsAtOrBelowDiveSurface(portal.PortalPoint))
+                        continue;
+
+                    components[portal.TargetNodeIndex] = component;
+                    pending.Push(portal.TargetNodeIndex);
+                }
+            }
+        }
+
+        return components;
+    }
 
     public ReadOnlySpan<FlightPortal> GetPortals
     (

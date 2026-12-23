@@ -357,6 +357,10 @@ public sealed class FlightPlanner : IFlightPlanner
                 return BuildResult(start, end, request.Destination, request.DestinationTolerance, [start, end], true);
         }
 
+        if (surfaceFloor != null &&
+            !graph.AreConnectedAboveSurface(surfaceFloor, startNode, endNode))
+            return NavigationPath.Failed(NavigationMode.Flight, request.Destination, request.DestinationTolerance);
+
         var anchors = FindHighLevelAnchors(volume, graph, start, end, startNode, endNode, request.Avoidance, surfaceFloor, cancel);
 
         if (anchors.Count < 2)

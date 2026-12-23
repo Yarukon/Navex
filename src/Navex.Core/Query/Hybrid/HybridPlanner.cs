@@ -8,6 +8,7 @@ using Navex.Core.Extensions;
 using Navex.Core.Navigation.Enums;
 using Navex.Core.Plan;
 using Navex.Core.Query.Flight;
+using Navex.Core.World;
 
 namespace Navex.Core.Query.Hybrid;
 
@@ -66,6 +67,21 @@ public sealed class HybridPlanner
         (int)(NavmeshPolyFlags.Unreachable | NavmeshPolyFlags.Unlandable),
         []
     );
+
+    private static readonly DtQueryDefaultFilter WaterSurfaceFilter = new
+    (
+        (int)NavmeshPolyFlags.Water,
+        (int)NavmeshPolyFlags.Unreachable,
+        []
+    );
+
+    private const float WATER_SURFACE_MIN_DEPTH = LAND_APPROACH_Y + WorldCharacterPhysics.FLIGHT_SWIM_DEPTH;
+
+    private const float WATER_SURFACE_MAX_DEPTH = 30f;
+
+    private const float WATER_COLUMN_BED_MARGIN = 1.5f;
+
+    private const float WATER_COLUMN_SURFACE_MARGIN = 3.5f;
 
     private const float TOUCHDOWN_MAX_WALK = 80f;
 
@@ -175,7 +191,15 @@ public sealed class HybridPlanner
             var surfaceFloor = ground.DiveLayer.HasDiveZones ?
                                    ground.DiveLayer :
                                    null;
-            var flightPath = TryPlanFlightWithTransitions(ground, flight, links, request, takeoffOverride, true, surfaceFloor, cancel);
+            // The bed of deep swim-only water cannot be flown to; stop at the surface above it.
+            var overDeepWater = TryFindWaterSurfaceAbove(ground, flight, request.Destination, out var waterSurface);
+            var flightRequest = overDeepWater ?
+                                    request with { Destination = waterSurface } :
+                                    request;
+            var flightPath = TryPlanFlightWithTransitions(ground, flight, links, flightRequest, takeoffOverride, !overDeepWater, surfaceFloor, cancel) with
+            {
+                RequestedDestination = request.Destination
+            };
 
             if (flightPath.Succeeded ||
                 !request.AllowGroundFallback)
@@ -1160,6 +1184,33 @@ public sealed class HybridPlanner
 
         approachAir = bestApproach;
         return found;
+    }
+
+    private static bool TryFindWaterSurfaceAbove
+    (
+        GroundNavData ground,
+        FlightNavData flight,
+        Vector3       point,
+        out Vector3   surface
+    )
+    {
+        surface = default;
+        var query = new DtNavMeshQuery(ground.Mesh);
+
+        if (!TryFindNearestDryGroundPoint(query, point, new(0.5f, WATER_SURFACE_MAX_DEPTH, 0.5f), out var nearest, out _, WaterSurfaceFilter) ||
+            nearest.Y - point.Y < WATER_SURFACE_MIN_DEPTH ||
+            ground.DiveLayer.IsAtOrBelowDiveSurface(point))
+            return false;
+
+        // Ground between the target and the water means the target is not in this water.
+        for (var y = point.Y + WATER_COLUMN_BED_MARGIN; y < nearest.Y - WATER_COLUMN_SURFACE_MARGIN; y += flight.Volume.LeafCellHeight)
+        {
+            if (flight.Volume.IsSolidWorld(point with { Y = y }))
+                return false;
+        }
+
+        surface = point with { Y = nearest.Y };
+        return true;
     }
 
     private static bool IsUnlandable

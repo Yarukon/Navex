@@ -2082,6 +2082,68 @@ public sealed class NavigationEngineTests
     }
 
     [Fact]
+    public void FlightCannotReachBelowTheMapThroughSwimOnlyWater()
+    {
+        // Swim-only water: the seam in the lake bed must not lead into the hollow mountain.
+        var (swimGround, swimFlight) = BuildLakeWithSeam(0x606400UL);
+        var start  = new Vector3(-35f, 10f, 0f);
+        var hollow = new Vector3(70f,  4f,  0f);
+
+        try
+        {
+            var navData = new NavData("test-lake-swim", swimGround, swimFlight, LogicalLinkSet.Empty);
+            Assert.False(new FlightSpatialQuery().IsConnected(swimFlight, start, hollow));
+            Assert.False(CreateHybridPlanner().Plan(navData, new(start, hollow, true, 0.5f, AllowGroundFallback: false, StartInFlight: true)).Succeeded);
+
+            // Swimming depth stays open, so targets at the water surface still work.
+            var surface = CreateHybridPlanner().Plan(navData, new(start, new(5f, -0.6f, 0f), true, 0.5f, AllowGroundFallback: false, StartInFlight: true));
+            Assert.Equal(PathfindStatus.Complete, surface.Status);
+            Assert.InRange(surface.FinalDestination.Y, -1.2f, 0f);
+            Assert.False(swimFlight.Volume.IsSolidWorld(new(5f, -0.9f, 0f)));
+
+            // A target on the deep bed resolves to the surface above it.
+            var bed = CreateHybridPlanner().Plan(navData, new(start, new(8f, -6f, 0f), true, 0.5f, AllowGroundFallback: false, StartInFlight: true));
+            Assert.Equal(PathfindStatus.Complete, bed.Status);
+            Assert.InRange(bed.FinalDestination.Y, -1.2f, 0f);
+        }
+        finally
+        {
+            swimGround.Release();
+        }
+
+        // Diveable water stays open, even where a swim surface covers the same spot.
+        foreach (var materials in new ulong[][] { [0xA06400UL], [0x606400UL, 0xA06400UL] })
+        {
+            var (diveGround, diveFlight) = BuildLakeWithSeam(materials);
+            Assert.True(new FlightSpatialQuery().IsConnected(diveFlight, start, hollow));
+            diveGround.Release();
+        }
+    }
+
+    private static (GroundNavData Ground, FlightNavData Flight) BuildLakeWithSeam
+    (
+        params ulong[] waterMaterials
+    )
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("world-shell", CreateBoxMesh(MeshType.FileMesh, new(-50f, -30f, -20f), new(100f, 40f, 20f), 0x2000UL));
+        scene.Meshes.Add("meadow-west", CreateQuadMesh(MeshType.Terrain, -50f, 0f, -20f, 20f, 0f, 0x7004UL));
+        scene.Meshes.Add("bed-west", CreateQuadMesh(MeshType.Terrain, 0f, 18f, -20f, 20f, -6f, 0x7004UL));
+        scene.Meshes.Add("bed-east", CreateQuadMesh(MeshType.Terrain, 22f, 40f, -20f, 20f, -6f, 0x7004UL));
+        scene.Meshes.Add("bank-west", CreateBoxMesh(MeshType.FileMesh, new(-0.5f, -6f, -20f), new(0f, 0f, 20f), 0x2000UL));
+        scene.Meshes.Add("bank-east", CreateBoxMesh(MeshType.FileMesh, new(40f, -6f, -20f), new(40.5f, 0f, 20f), 0x2000UL));
+        scene.Meshes.Add("meadow-east", CreateQuadMesh(MeshType.Terrain, 40f, 60f, -20f, 20f, 0f, 0x7004UL));
+        scene.Meshes.Add("mountain-face", CreateBoxMesh(MeshType.FileMesh, new(59.5f, 0f, -20f), new(60f, 20f, 20f), 0x2000UL));
+        scene.Meshes.Add("mountain-top", CreateQuadMesh(MeshType.Terrain, 59.5f, 100f, -20f, 20f, 20f, 0x207004UL));
+        scene.Meshes.Add("hollow-floor", CreateQuadMesh(MeshType.FileMesh, 66f, 74f, -6f, 6f, 2f, 0x7004UL));
+
+        for (var i = 0; i < waterMaterials.Length; ++i)
+            scene.Meshes.Add($"water-{i}", CreateQuadMesh(MeshType.Terrain, 0f, 40f, -20f, 20f, -0.6f, waterMaterials[i]));
+
+        return (new GroundNavBuilder().Build("test-lake-seam", scene, new()), new FlightNavBuilder().Build("test-lake-seam", scene, new()));
+    }
+
+    [Fact]
     public void FlightBuilderHandlesFlatSlopedVerticalAndSplitRegions()
     {
         var scene = new BuildScene();
@@ -2089,7 +2151,7 @@ public sealed class NavigationEngineTests
         scene.Meshes.Add("slope-ramp", CreateRampMesh(MeshType.Terrain, 2f, 10f, -6f, 6f, 0f, 4f, 0x2000UL));
         scene.Meshes.Add("wall-left", CreateBoxMesh(MeshType.FileMesh, new(-0.5f, 0f, -12f), new(0.5f, 8f, -2.5f), 0x2000UL));
         scene.Meshes.Add("wall-right", CreateBoxMesh(MeshType.FileMesh, new(-0.5f, 0f, 2.5f), new(0.5f, 8f, 12f), 0x2000UL));
-        scene.Meshes.Add("water-surface", CreateQuadMesh(MeshType.FileMesh, -16f, 16f, -12f, 12f, 5f, 0x402000UL));
+        scene.Meshes.Add("water-surface", CreateQuadMesh(MeshType.FileMesh, -16f, 16f, -12f, 12f, 5f, 0xC02000UL));
 
         var flightData    = new FlightNavBuilder().Build("test-flight-shapes", scene, new());
         var flightQuery   = new FlightSpatialQuery();

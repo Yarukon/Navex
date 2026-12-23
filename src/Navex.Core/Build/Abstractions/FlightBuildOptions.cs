@@ -6,7 +6,7 @@ namespace Navex.Core.Build.Abstractions;
 public sealed record FlightBuildOptions
 {
     // 飞行构建逻辑变更时递增，旧缓存会因签名不匹配自动失效重建
-    public const int BUILD_VERSION = 6;
+    public const int BUILD_VERSION = 7;
 
     public int CustomizationVersion { get; init; }
 
