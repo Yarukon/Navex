@@ -145,7 +145,7 @@ public sealed class GroundConnectivityIndex
                (flags & NavmeshPolyFlags.Unreachable)    == 0;
     }
 
-    private static float ComputePolyAreaXZ
+    internal static float ComputePolyAreaXZ
     (
         float[] verts,
         DtPoly  poly

@@ -12,6 +12,7 @@ using Navex.Core.Build.Ground.Enums;
 using Navex.Core.Build.Models;
 using Navex.Core.Codec;
 using Navex.Core.Data;
+using Navex.Core.Data.Ground;
 using Navex.Core.Extensions;
 using Navex.Core.World;
 using ZstdSharp;
@@ -315,6 +316,8 @@ public sealed class GroundNavBuilder : IGroundBuilder
             if (built.MeshData != null)
                 navMesh.AddTile(built.MeshData, 0, 0, out _);
         }
+
+        UnlandableGroundMarker.Apply(navMesh, LogicalLinkSet.Empty);
 
         var addTileMs = Stopwatch.GetElapsedTime(addTileStartTicks).TotalMilliseconds;
 
@@ -958,6 +961,10 @@ public sealed class GroundNavBuilder : IGroundBuilder
         }
 
         RcAreas.ErodeWalkableArea(telemetry, spec.WalkableRadiusVoxels, chf);
+
+        if (options.ClassifyUnlandableGround)
+            UnlandableGroundClassifier.MarkAreas(CollectionsMarshal.AsSpan(jobs), chf);
+
         MedianFilterWalkableArea(chf);
         var t3           = Stopwatch.GetTimestamp();
         var compactTicks = t3 - t2;
@@ -997,11 +1004,15 @@ public sealed class GroundNavBuilder : IGroundBuilder
             {
                 0                      => (NavmeshArea.Null, NavmeshPolyFlags.None),
                 (int)NavmeshArea.Water => (NavmeshArea.Water, NavmeshPolyFlags.Water),
+                UnlandableGroundClassifier.UNLANDABLE_AREA
+                                       => (NavmeshArea.Ground, NavmeshPolyFlags.Ground | NavmeshPolyFlags.Unlandable),
                 _                      => (NavmeshArea.Ground, NavmeshPolyFlags.Ground)
             };
             pmesh.areas[i] = (int)area;
             pmesh.flags[i] = (int)flags;
         }
+
+        UnlandableGroundClassifier.RestoreAreas(chf);
 
         var dmesh = RcMeshDetails.BuildPolyMeshDetail
         (

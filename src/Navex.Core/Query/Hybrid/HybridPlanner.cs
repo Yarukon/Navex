@@ -60,6 +60,21 @@ public sealed class HybridPlanner
         []
     );
 
+    private static readonly DtQueryDefaultFilter LandableGroundFilter = new
+    (
+        (int)NavmeshPolyFlags.Ground,
+        (int)(NavmeshPolyFlags.Unreachable | NavmeshPolyFlags.Unlandable),
+        []
+    );
+
+    private const float TOUCHDOWN_MAX_WALK = 80f;
+
+    private const int TOUCHDOWN_MAX_POLYS = 4096;
+
+    private const float TOUCHDOWN_INSET = 1.5f;
+
+    private const float TOUCHDOWN_MIN_CLEARANCE = 0.6f;
+
     private static readonly float[] LandingSearchRadii = [1.5f, 3.0f, 4.5f, 6.0f, 7.5f];
 
     private const int LANDING_SEARCH_ANGLE_STEPS = 12;
@@ -798,15 +813,32 @@ public sealed class HybridPlanner
         var needTakeoff = needTakeoffOverride ??
                           (request.StartInFlight != true &&
                            groundQuery.IsPointOnMesh(ground, request.Start, 2f));
-        var landTarget = request.Destination;
+        var landTarget  = request.Destination;
+        var landPolyRef = 0L;
         var needLand = allowLand &&
-                       TryResolveLandingPoint(ground, flight, request.Destination, request.DestinationTolerance, out landTarget);
+                       TryResolveLandingPoint(ground, flight, request.Destination, request.DestinationTolerance, out landTarget, out landPolyRef);
 
         var airStart = request.Start;
         var airEnd   = request.Destination;
 
+        // Mounts cannot land on the target itself: touch down on the nearest landable ground and walk, or stay in the air.
+        Vector3? touchdown    = null;
+        var      touchdownAir = Vector3.Zero;
+
+        if (needLand && IsUnlandable(ground, landPolyRef))
+        {
+            if (TryFindTouchdownNear(ground, flight, landTarget, landPolyRef, surfaceFloor, cancel, out var nearbyTouchdown, out touchdownAir))
+                touchdown = nearbyTouchdown;
+            else
+            {
+                needLand = false;
+                airEnd   = FindCeilingAwareAirPoint(flight, landTarget, LAND_APPROACH_Y, surfaceFloor) ?? airEnd;
+            }
+        }
+
         if (request.StartInFlight == true &&
             !needTakeoff                  &&
+            touchdown == null             &&
             needLand)
         {
             var sdx              = request.Start.X - landTarget.X;
@@ -855,7 +887,9 @@ public sealed class HybridPlanner
                 needTakeoff = false;
         }
 
-        if (needLand)
+        if (touchdown != null)
+            airEnd = touchdownAir;
+        else if (needLand)
         {
             if (FindCeilingAwareAirPoint(flight, landTarget, LAND_APPROACH_Y, surfaceFloor) is { } openApproach)
                 airEnd = openApproach;
@@ -897,12 +931,29 @@ public sealed class HybridPlanner
             var landDz      = finalDestination.Z - landTarget.Z;
             var landHorizSq = (landDx * landDx) + (landDz * landDz);
 
-            if (landHorizSq <= LAND_DIRECT_MAX_HORIZ_SQ)
+            if (touchdown is { } touchdownPoint)
+            {
+                var walkIn = groundPlanner.Plan
+                (
+                    ground,
+                    links,
+                    new(touchdownPoint, landTarget, request.DestinationTolerance, request.Avoidance, request.ActiveConditionMask),
+                    cancel
+                );
+
+                if (!walkIn.Succeeded)
+                    return NavigationPath.Failed(NavigationMode.Flight, request.Destination, request.DestinationTolerance);
+
+                combinedSteps.Add(new(NavigationActionKind.Land, finalDestination, touchdownPoint, 0f));
+                combinedSteps.AddRange(walkIn.Steps);
+                finalDestination = walkIn.FinalDestination;
+            }
+            else if (landHorizSq <= LAND_DIRECT_MAX_HORIZ_SQ)
             {
                 combinedSteps.Add(new(NavigationActionKind.Land, finalDestination, landTarget, request.DestinationTolerance));
                 finalDestination = landTarget;
             }
-            else if (TryFindNearestDryGroundPoint(ground, finalDestination, new(2.0f, 8.0f, 2.0f), out var touchPt, out _))
+            else if (TryFindNearestDryGroundPoint(new(ground.Mesh), finalDestination, new(2.0f, 8.0f, 2.0f), out var touchPt, out _, LandableGroundFilter))
             {
                 var walkTail = groundPlanner.Plan
                 (
@@ -965,18 +1016,19 @@ public sealed class HybridPlanner
 
     private static bool TryFindNearestDryGroundPoint
     (
-        DtNavMeshQuery query,
-        Vector3        point,
-        Vector3        halfExtents,
-        out Vector3    nearest,
-        out long       polyRef
+        DtNavMeshQuery        query,
+        Vector3               point,
+        Vector3               halfExtents,
+        out Vector3           nearest,
+        out long              polyRef,
+        DtQueryDefaultFilter? filter = null
     )
     {
         var status = query.FindNearestPoly
         (
             point.ToRecast(),
             halfExtents.ToRecast(),
-            DryGroundFilter,
+            filter ?? DryGroundFilter,
             out polyRef,
             out var nearestPt,
             out _
@@ -1073,7 +1125,7 @@ public sealed class HybridPlanner
                     landTarget.Z + (MathF.Sin(angle) * radius)
                 );
 
-                if (TryFindNearestDryGroundPoint(query, probe, sampleExtents, out var candidate, out var polyRef))
+                if (TryFindNearestDryGroundPoint(query, probe, sampleExtents, out var candidate, out var polyRef, LandableGroundFilter))
                     ConsiderCandidate(candidate, polyRef);
             }
         }
@@ -1084,7 +1136,7 @@ public sealed class HybridPlanner
         (
             centerRc,
             new(LANDING_SEARCH_MAX_RADIUS, LANDING_SEARCH_MAX_DY, LANDING_SEARCH_MAX_RADIUS),
-            DryGroundFilter,
+            LandableGroundFilter,
             polyBuffer,
             out var polyCount,
             polyBuffer.Length
@@ -1110,18 +1162,148 @@ public sealed class HybridPlanner
         return found;
     }
 
+    private static bool IsUnlandable
+    (
+        GroundNavData ground,
+        long          polyRef
+    )
+    {
+        if (polyRef == 0)
+            return false;
+
+        ground.Mesh.GetTileAndPolyByRefUnsafe(polyRef, out _, out var poly);
+        return (poly.flags & (int)NavmeshPolyFlags.Unlandable) != 0;
+    }
+
+    /// <summary>
+    ///     Finds the landable spot with the shortest walk to an unlandable target.
+    /// </summary>
+    private bool TryFindTouchdownNear
+    (
+        GroundNavData     ground,
+        FlightNavData     flight,
+        Vector3           landTarget,
+        long              landPolyRef,
+        DiveLayerData?    surfaceFloor,
+        CancellationToken cancel,
+        out Vector3       touchdown,
+        out Vector3       approachAir
+    )
+    {
+        touchdown   = default;
+        approachAir = default;
+
+        var mesh    = ground.Mesh;
+        var query   = new DtNavMeshQuery(mesh);
+        var open    = new PriorityQueue<(long PolyRef, Vector3 Entry, float Cost), float>();
+        var visited = new HashSet<long>();
+        open.Enqueue((landPolyRef, landTarget, 0f), 0f);
+
+        while (open.TryDequeue(out var node, out _) && visited.Count < TOUCHDOWN_MAX_POLYS)
+        {
+            if (!visited.Add(node.PolyRef))
+                continue;
+
+            if ((visited.Count & 255) == 0)
+                cancel.ThrowIfCancellationRequested();
+
+            mesh.GetTileAndPolyByRefUnsafe(node.PolyRef, out var tile, out var poly);
+
+            if ((poly.flags & (int)NavmeshPolyFlags.Unlandable) == 0 &&
+                TryResolveTouchdown(ground, flight, query, node.PolyRef, node.Entry, surfaceFloor, out touchdown, out approachAir))
+                return true;
+
+            for (var link = poly.firstLink; link != DtDetour.DT_NULL_LINK; link = tile.links[link].next)
+            {
+                var neighborRef = tile.links[link].refs;
+
+                if (neighborRef == 0 || visited.Contains(neighborRef))
+                    continue;
+
+                mesh.GetTileAndPolyByRefUnsafe(neighborRef, out var neighborTile, out var neighborPoly);
+
+                if (neighborPoly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION ||
+                    !DryGroundFilter.PassFilter(neighborRef, neighborTile, neighborPoly)     ||
+                    query.GetPortalPoints(node.PolyRef, neighborRef, out var left, out var right, out _, out _).Failed())
+                    continue;
+
+                var entry = ((left + right) * 0.5f).ToSystem();
+                var cost  = node.Cost + Vector3.Distance(node.Entry, entry);
+
+                if (cost <= TOUCHDOWN_MAX_WALK)
+                    open.Enqueue((neighborRef, entry, cost), cost);
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryResolveTouchdown
+    (
+        GroundNavData  ground,
+        FlightNavData  flight,
+        DtNavMeshQuery query,
+        long           polyRef,
+        Vector3        entry,
+        DiveLayerData? surfaceFloor,
+        out Vector3    touchdown,
+        out Vector3    approachAir
+    )
+    {
+        touchdown   = default;
+        approachAir = default;
+        ground.Mesh.GetTileAndPolyByRefUnsafe(polyRef, out var tile, out var poly);
+
+        var center = Vector3.Zero;
+
+        for (var i = 0; i < poly.vertCount; ++i)
+        {
+            var vertex = poly.verts[i] * 3;
+            center += new Vector3(tile.data.verts[vertex], tile.data.verts[vertex + 1], tile.data.verts[vertex + 2]);
+        }
+
+        center /= poly.vertCount;
+
+        // Step inside the polygon so the mount does not touch the unlandable edge.
+        var inset = Vector3.Distance(entry, center);
+        var point = inset <= TOUCHDOWN_INSET ?
+                        center :
+                        Vector3.Lerp(entry, center, TOUCHDOWN_INSET / inset);
+        var pointRc = point.ToRecast();
+
+        if (query.GetPolyHeight(polyRef, pointRc, out var height).Failed())
+            return false;
+
+        point.Y   = height;
+        pointRc.Y = height;
+
+        if (ground.DiveLayer.IsUnderwater(point)                                                                                             ||
+            (surfaceFloor != null && surfaceFloor.IsAtOrBelowDiveSurface(point))                                                             ||
+            query.FindDistanceToWall(polyRef, pointRc, TOUCHDOWN_MIN_CLEARANCE, DryGroundFilter, out var clearance, out _, out _).Failed() ||
+            clearance < TOUCHDOWN_MIN_CLEARANCE - 0.01f                                                                                      ||
+            FindCeilingAwareAirPoint(flight, point, LAND_APPROACH_Y, surfaceFloor) is not { } air                                            ||
+            air.Y > point.Y + LAND_APPROACH_Y + 0.5f)
+            return false;
+
+        touchdown   = point;
+        approachAir = air;
+        return true;
+    }
+
     private bool TryResolveLandingPoint
     (
         GroundNavData ground,
         FlightNavData flight,
         Vector3       destination,
         float         tolerance,
-        out Vector3   landTarget
+        out Vector3   landTarget,
+        out long      landPolyRef
     )
     {
-        landTarget = destination;
+        landTarget  = destination;
+        landPolyRef = 0;
 
-        if (TryFindNearestDryGroundPoint(ground, destination, new(0.35f, LAND_GROUND_SEARCH_Y, 0.35f), out var directGround, out _))
+        if (TryFindNearestDryGroundPoint(ground, destination, new(0.35f, LAND_GROUND_SEARCH_Y, 0.35f), out var directGround, out var directRef))
         {
             var dx = destination.X - directGround.X;
             var dz = destination.Z - directGround.Z;
@@ -1138,7 +1320,8 @@ public sealed class HybridPlanner
 
                 if (!ground.DiveLayer.IsUnderwater(candidate))
                 {
-                    landTarget = candidate;
+                    landTarget  = candidate;
+                    landPolyRef = directRef;
                     return true;
                 }
             }
@@ -1148,7 +1331,7 @@ public sealed class HybridPlanner
         {
             var snapRadius = Math.Clamp(MathF.Max(LAND_OFFMESH_SNAP_MIN_XZ, tolerance), LAND_OFFMESH_SNAP_MIN_XZ, LAND_OFFMESH_SNAP_MAX_XZ);
 
-            if (TryFindNearestDryGroundPoint(ground, destination, new(snapRadius, LAND_GROUND_SEARCH_Y, snapRadius), out var nearbyGround, out _))
+            if (TryFindNearestDryGroundPoint(ground, destination, new(snapRadius, LAND_GROUND_SEARCH_Y, snapRadius), out var nearbyGround, out var nearbyRef))
             {
                 var dx = destination.X - nearbyGround.X;
                 var dz = destination.Z - nearbyGround.Z;
@@ -1159,7 +1342,8 @@ public sealed class HybridPlanner
                     dy                    <= LAND_ABOVE_GROUND_MARGIN  &&
                     !ground.DiveLayer.IsUnderwater(nearbyGround))
                 {
-                    landTarget = nearbyGround;
+                    landTarget  = nearbyGround;
+                    landPolyRef = nearbyRef;
                     return true;
                 }
             }

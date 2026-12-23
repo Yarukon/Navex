@@ -6,6 +6,7 @@ using Navex.Core.Build.Flight;
 using Navex.Core.Build.Ground;
 using Navex.Core.Build.Ground.Enums;
 using Navex.Core.Build.Models;
+using Navex.Core.Codec;
 using Navex.Core.Data;
 using Navex.Core.Data.Ground;
 using Navex.Core.Extensions;
@@ -169,6 +170,94 @@ public sealed class NavigationEngineTests
         {
             groundData.Release();
         }
+    }
+
+    [Fact]
+    public void UnlandableGroundIsKeptOnlyWhereItCanBeReached()
+    {
+        var scene   = CreateUnlandableScene();
+        var options = new Navex.Core.Build.Abstractions.GroundBuildOptions { ClassifyUnlandableGround = true };
+        var data    = new GroundNavBuilder().Build("test-unlandable-reach", scene, options);
+        var query   = new GroundSpatialQuery();
+
+        try
+        {
+            // Same material: the road joins landable ground, the mountain does not.
+            Assert.True(query.IsPointOnMesh(data, new(32f, 0f, 0f), 1f));
+            Assert.Equal(PathfindStatus.Complete, new GroundPlanner().Plan(data, LogicalLinkSet.Empty, new(new(5f, 0f, 0f), new(59f, 0f, 0f))).Status);
+            Assert.False(query.IsPointOnMesh(data, new(90f, 12f, 0f), 1f));
+
+            // The marks survive the cache, and a teleport onto the mountain makes it reachable.
+            using var stream = new MemoryStream();
+            var       codec  = new GroundNavCodec();
+            codec.Write(new BinaryWriter(stream), data);
+            stream.Position = 0;
+            var loaded   = codec.TryReadWithoutVersionCheck(new BinaryReader(stream))!.Data;
+            var teleport = new LogicalLinkSet([new(1, new(5f, 0f, 0f), new(90f, 12f, 0f), LogicalLinkKind.Teleport, false, 0f, 0f)]);
+            Assert.True(UnlandableGroundMarker.Apply(loaded.Mesh, LogicalLinkSet.Empty) > 0);
+            Assert.False(query.IsPointOnMesh(loaded, new(90f, 12f, 0f), 1f));
+            Assert.Equal(0, UnlandableGroundMarker.Apply(loaded.Mesh, teleport));
+            Assert.True(query.IsPointOnMesh(loaded, new(90f, 12f, 0f), 1f));
+            loaded.Release();
+        }
+        finally
+        {
+            data.Release();
+        }
+
+        // Areas without flight keep every walkable surface.
+        var groundOnly = new GroundNavBuilder().Build("test-unlandable-no-flight", scene, new());
+        Assert.True(query.IsPointOnMesh(groundOnly, new(90f, 12f, 0f), 1f));
+        groundOnly.Release();
+    }
+
+    [Fact]
+    public void HybridPlannerNeverLandsOnUnlandableGround()
+    {
+        var scene   = CreateUnlandableScene();
+        var options = new Navex.Core.Build.Abstractions.GroundBuildOptions { ClassifyUnlandableGround = true };
+        var ground  = new GroundNavBuilder().Build("test-unlandable-landing", scene, options);
+        var flight  = new FlightNavBuilder().Build("test-unlandable-landing", scene, new());
+
+        try
+        {
+            var navData = new NavData("test-unlandable-landing", ground, flight, LogicalLinkSet.Empty);
+            var start   = new Vector3(5f, 15f, 0f);
+
+            // The road spans x 20..44; the target is nearer its right end.
+            var road = CreateHybridPlanner().Plan(navData, new(start, new(36f, 0f, 0f), true, 0.5f, AllowGroundFallback: false, StartInFlight: true));
+            Assert.Equal(PathfindStatus.Complete, road.Status);
+            var land = Assert.Single(road.Steps, step => step.Action == NavigationActionKind.Land);
+            Assert.True(land.End.X > 44f, $"landed at {land.End:F1}");
+            Assert.Equal(NavigationActionKind.Walk, road.Steps[^1].Action);
+            Assert.InRange(Vector3.Distance(road.FinalDestination, new(36f, 0f, 0f)), 0f, 0.6f);
+
+            // Starting right above the road must not shortcut into a direct landing either.
+            var above = CreateHybridPlanner().Plan(navData, new(new(36f, 2.5f, 0f), new(36f, 0f, 0f), true, 0.5f, AllowGroundFallback: false, StartInFlight: true));
+            Assert.All(above.Steps, step => Assert.True(step.Action != NavigationActionKind.Land || step.End.X is < 20f or > 44f));
+
+            var mountain = CreateHybridPlanner().Plan(navData, new(start, new(90f, 12f, 0f), true, 0.5f, AllowGroundFallback: false, StartInFlight: true));
+            Assert.DoesNotContain(mountain.Steps, step => step.Action == NavigationActionKind.Land);
+
+            // Landable ground is still landed on directly.
+            var meadow = CreateHybridPlanner().Plan(navData, new(start, new(56f, 0f, 0f), true, 0.5f, AllowGroundFallback: false, StartInFlight: true));
+            Assert.Equal(NavigationActionKind.Land, meadow.Steps[^1].Action);
+        }
+        finally
+        {
+            ground.Release();
+        }
+    }
+
+    private static BuildScene CreateUnlandableScene()
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("meadow-west", CreateQuadMesh(MeshType.Terrain, 0f, 20f, -10f, 10f, 0f, 0x7004UL));
+        scene.Meshes.Add("road", CreateQuadMesh(MeshType.Terrain, 20f, 44f, -10f, 10f, 0f, 0x207004UL));
+        scene.Meshes.Add("meadow-east", CreateQuadMesh(MeshType.Terrain, 44f, 64f, -10f, 10f, 0f, 0x7004UL));
+        scene.Meshes.Add("mountain", CreateQuadMesh(MeshType.Terrain, 80f, 100f, -10f, 10f, 12f, 0x207004UL));
+        scene.Meshes.Add("pebble", CreateQuadMesh(MeshType.FileMesh, 84f, 86f, -1f, 1f, 12.05f, 0x7004UL));
+        return scene;
     }
 
     [Fact]

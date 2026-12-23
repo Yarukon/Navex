@@ -40,6 +40,9 @@ public enum NavmeshPolyFlags
     /// <summary>可游泳水面区域。</summary>
     Water = 1 << 8,
 
+    /// <summary>飞行坐骑无法降落的地面，仍可步行通过。</summary>
+    Unlandable = 1 << 9,
+
     /// <summary>所有可穿越方式的组合，用于允许任意移动类型的查询。</summary>
     AllTraversable = Ground | Water | GeneratedDropDown | GeneratedUpwardJump | ManualOffMesh | Shortcut | Teleport | ClientPath
 }

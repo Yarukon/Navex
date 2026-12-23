@@ -4,6 +4,7 @@ using Navex.Core.Build;
 using Navex.Core.Build.Abstractions;
 using Navex.Core.Build.Ground.Enums;
 using Navex.Core.Data;
+using Navex.Core.Data.Ground;
 using Navex.Customization;
 using Navex.Customization.Abstractions;
 using Navex.Game;
@@ -301,6 +302,9 @@ public sealed class NavDataLoader
                 }
             }
 
+            if (groundResult != null)
+                MarkUnreachableGround(groundResult.Data, links);
+
             // 确认无法全量原地复用，清理旧的运行态（若地面已就绪且复用同一引用则保留）
             var resolvedGround = groundResult?.Data ?? reusedGroundMem;
             var resolvedFlight = flightResult?.Data ?? reusedFlightMem;
@@ -330,6 +334,7 @@ public sealed class NavDataLoader
                                               var readStart   = Stopwatch.GetTimestamp();
                                               var builtGround = cacheStore.TryReadGround(groundFile, groundOptions.CustomizationVersion, groundSig, cancel) ??
                                                                 throw new InvalidOperationException("地面缓存写入后读取失败");
+                                              MarkUnreachableGround(builtGround.Data, links);
                                               var readBuiltMs = Stopwatch.GetElapsedTime(readStart).TotalMilliseconds;
                                               Volatile.Write(ref isFlightSupported, true);
                                               dataStore.PublishGround(cacheKey, builtGround.Data, links);
@@ -377,6 +382,7 @@ public sealed class NavDataLoader
                 groundResult = cacheStore.TryReadGround(groundFile, groundOptions.CustomizationVersion, groundSig, cancel) ??
                                throw new InvalidOperationException("地面缓存写入后读取失败");
                 resolvedGround = groundResult.Data;
+                MarkUnreachableGround(resolvedGround, links);
                 groundReadMs   = Stopwatch.GetElapsedTime(readStart).TotalMilliseconds;
             }
 
@@ -476,8 +482,22 @@ public sealed class NavDataLoader
     ) =>
         customization.CustomizeGroundOptions(scene, new()) with
         {
-            CustomizationVersion = customization.Version
+            CustomizationVersion     = customization.Version,
+            ClassifyUnlandableGround = customization.IsFlyingSupported(scene)
         };
+
+    private void MarkUnreachableGround
+    (
+        GroundNavData  ground,
+        LogicalLinkSet links
+    )
+    {
+        var start  = Stopwatch.GetTimestamp();
+        var marked = UnlandableGroundMarker.Apply(ground.Mesh, links);
+
+        if (marked > 0)
+            log.Debug($"[NavDataLoader] 已标记无法抵达的禁止降落地面: {marked} 个多边形, {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0}ms");
+    }
 
     internal static LogicalLinkSet BuildLogicalLinks
     (
