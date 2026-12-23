@@ -2614,4 +2614,87 @@ public sealed class NavigationEngineTests
         mesh.Instances.Add(new(2, Matrix4x3.Identity, part.LocalBounds, material, PrimitiveFlags.None, PrimitiveFlags.None));
         return mesh;
     }
+
+    [Fact]
+    public void GroundPlannerWalksUpRampInsteadOfSideJumpingOntoIt()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.FileMesh, -10f, 20f, -10f, 12f, 0f, mat));
+        scene.Meshes.Add("ramp", CreateSolidRampWedgeMesh(MeshType.FileMesh, 0f, 8f, 0f, 4f, 0f, 2.0f, mat));
+        scene.Meshes.Add("platform", CreateBoxMesh(MeshType.FileMesh, new(8f, -1f, 0f), new(16f, 2.0f, 4f), mat));
+
+        var data = new GroundNavBuilder().Build("test-ramp-no-side-jump", scene, new());
+
+        try
+        {
+            Assert.True(data.GeneratedUpwardJumpLinkCount > 0, "Expected side-jump links onto ramp to exist");
+
+            var planner = new GroundPlanner();
+
+            var nearRamp = planner.Plan(data, LogicalLinkSet.Empty, new(new(-2f, 0.2f, -1.5f), new(12f, 2.2f, 2f)));
+            Assert.Equal(PathfindStatus.Complete, nearRamp.Status);
+            Assert.DoesNotContain(nearRamp.Steps, step => step.Action == NavigationActionKind.Jump);
+
+            var besideRamp = planner.Plan(data, LogicalLinkSet.Empty, new(new(0.5f, 0.2f, -1.5f), new(12f, 2.2f, 2f)));
+            Assert.Equal(PathfindStatus.Complete, besideRamp.Status);
+            Assert.DoesNotContain(besideRamp.Steps, step => step.Action == NavigationActionKind.Jump);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    private static Mesh CreateSolidRampWedgeMesh
+    (
+        MeshType meshType,
+        float    minX,
+        float    maxX,
+        float    minZ,
+        float    maxZ,
+        float    minY,
+        float    maxY,
+        ulong    material
+    )
+    {
+        var flags = CollisionMaterial.GetFlags(material);
+        var part = new MeshPart
+        {
+            Vertices =
+            [
+                new(minX, minY, minZ), // 0: low-front
+                new(maxX, minY, minZ), // 1: high-base-front
+                new(maxX, maxY, minZ), // 2: high-top-front
+                new(minX, minY, maxZ), // 3: low-back
+                new(maxX, minY, maxZ), // 4: high-base-back
+                new(maxX, maxY, maxZ)  // 5: high-top-back
+            ],
+            Primitives =
+            [
+                // slope (+Y normal)
+                new(0, 5, 2, flags, material),
+                new(0, 3, 5, flags, material),
+                // -Z side wall
+                new(0, 2, 1, flags, material),
+                // +Z side wall
+                new(3, 4, 5, flags, material),
+                // +X back wall
+                new(1, 2, 5, flags, material),
+                new(1, 5, 4, flags, material),
+                // -Y bottom
+                new(0, 1, 4, flags, material),
+                new(0, 4, 3, flags, material)
+            ],
+            LocalBounds = new(new(minX, minY, minZ), new(maxX, maxY, maxZ))
+        };
+        var mesh = new Mesh
+        {
+            MeshType    = meshType,
+            LocalBounds = part.LocalBounds
+        };
+        mesh.Parts.Add(part);
+        mesh.Instances.Add(new(3, Matrix4x3.Identity, part.LocalBounds, material, PrimitiveFlags.None, PrimitiveFlags.None));
+        return mesh;
+    }
 }

@@ -1,7 +1,16 @@
 using System.Numerics;
 using Navex.Core.Plan;
+using Navex.Core.World;
 
 namespace Navex.Core.Geometry;
+
+public readonly record struct JumpLaunchWindow
+(
+    float MinDist,
+    float MaxDist,
+    float PreferredLaunchMax,
+    float RunUpBackDist
+);
 
 public static class WaypointProgressionMath
 {
@@ -123,7 +132,7 @@ public static class WaypointProgressionMath
         if (activeStepIndex < 0 || activeStepIndex >= steps.Count)
             return false;
 
-        var      maxIndex  = Math.Min(steps.Count - 1, activeStepIndex + 3);
+        var      maxIndex  = Math.Min(steps.Count - 1, activeStepIndex + 6);
         var      lastIdx   = -1;
         Vector3? lastDirXZ = null;
 
@@ -179,6 +188,99 @@ public static class WaypointProgressionMath
         return false;
     }
 
+    public static bool TryComputeJumpLaunchWindow
+    (
+        float                deltaY,
+        float                launchSpeed,
+        float                runUpSpeed,
+        float                linkLenXZ,
+        out JumpLaunchWindow window
+    )
+    {
+        window = default;
+
+        if (!WorldCharacterPhysics.TryComputeJumpTakeoffDistanceWindow(deltaY, launchSpeed, out var minDist, out var maxDist))
+            return false;
+
+        var apexWithBody = (launchSpeed * (WorldCharacterPhysics.JUMP_SPEED / WorldCharacterPhysics.GRAVITY)) +
+                           (WorldCharacterPhysics.COLLISION_SPHERE_RADIUS * 0.5f);
+        var minBandMax         = MathF.Min(maxDist, minDist + 0.55f);
+        var targetDist         = MathF.Min(apexWithBody, MathF.Max(minBandMax, linkLenXZ + 1.0f));
+        var preferredLaunchMax = Math.Clamp(MathF.Max(targetDist, minBandMax), minDist, maxDist);
+
+        if (!WorldCharacterPhysics.TryComputeJumpTakeoffDistanceWindow(deltaY, runUpSpeed, out var runUpMin, out var runUpMax))
+        {
+            runUpMin = minDist;
+            runUpMax = maxDist;
+        }
+
+        var runUpBackDist = Math.Clamp
+        (
+            MathF.Max(preferredLaunchMax + 1.15f, runUpMin + 1.50f),
+            runUpMin + 0.75f,
+            MathF.Max(runUpMax + 1.25f, 5.5f)
+        );
+
+        window = new(minDist, maxDist, preferredLaunchMax, runUpBackDist);
+        return true;
+    }
+
+    public static bool ShouldPreAdvanceIntoJumpStep
+    (
+        Vector3        currentPosition,
+        NavigationStep walkStep,
+        NavigationStep jumpStep,
+        float          effectiveSpeed
+    )
+    {
+        if (walkStep.Action != NavigationActionKind.Walk ||
+            jumpStep.Action != NavigationActionKind.Jump)
+            return false;
+
+        var deltaY = jumpStep.End.Y - currentPosition.Y;
+
+        if (deltaY <= WorldCharacterPhysics.MAX_CLIMB_HEIGHT)
+            return false;
+
+        var linkVecXZ = (jumpStep.End - jumpStep.Start) with { Y = 0f };
+        var linkLenXZ = linkVecXZ.Length();
+
+        if (linkLenXZ < 0.1f)
+            return false;
+
+        if (!TryComputeJumpLaunchWindow(deltaY, effectiveSpeed, effectiveSpeed, linkLenXZ, out var win))
+            return false;
+
+        var flatWalkEnd   = walkStep.End with { Y = 0f };
+        var flatJumpStart = jumpStep.Start with { Y = 0f };
+
+        if (Vector3.DistanceSquared(flatWalkEnd, flatJumpStart) > 0.75f * 0.75f)
+            return false;
+
+        var flatCurr      = currentPosition with { Y = 0f };
+        var flatWalkStart = walkStep.Start with { Y = 0f };
+        var flatJumpEnd   = jumpStep.End with { Y = 0f };
+        var toEndXZ       = flatJumpEnd - flatCurr;
+        var distToEndXZ   = toEndXZ.Length();
+
+        if (distToEndXZ < 0.1f)
+            return false;
+
+        if (Vector3.Dot(toEndXZ / distToEndXZ, linkVecXZ / linkLenXZ) < 0.65f)
+            return false;
+
+        if (DistanceToLineSegment(flatCurr, flatWalkStart, flatWalkEnd) > 1.25f)
+            return false;
+
+        var maxStartDist = Math.Clamp(MathF.Max(1.5f, (win.MaxDist - linkLenXZ) + 1.25f), 1.5f, 4.5f);
+
+        if (Vector3.Distance(flatCurr, flatJumpStart) > maxStartDist)
+            return false;
+
+        var preAlignLead = Math.Clamp(effectiveSpeed * 0.12f, 0.60f, 1.20f);
+        return distToEndXZ <= MathF.Min(win.MaxDist + preAlignLead, win.PreferredLaunchMax + preAlignLead);
+    }
+
     public static bool IsWithinFlatJumpTakeoffZone
     (
         Vector3 currentPosition,
@@ -218,6 +320,169 @@ public static class WaypointProgressionMath
         var closestXZ    = flatStart + (flatSeg * Math.Clamp(t, 0f, 1f));
         var lateralError = Vector3.Distance(flatCurr, closestXZ);
         return lateralError <= maxLateralError;
+    }
+
+    public static bool IsProgressingAlongPostJumpGroundSegment
+    (
+        Vector3 currentPosition,
+        Vector3 stepStart,
+        Vector3 stepEnd,
+        float   maxLateralError = 2.5f,
+        float   maxDyBelow      = 0.60f,
+        float   maxDyAbove      = 1.2f
+    )
+    {
+        var flatStart = stepStart with { Y = 0f };
+        var flatEnd   = stepEnd with { Y = 0f };
+        var flatCurr  = currentPosition with { Y = 0f };
+        var flatSeg   = flatEnd - flatStart;
+        var segLenSq  = flatSeg.LengthSquared();
+
+        if (segLenSq <= 0.01f)
+            return false;
+
+        var segLen = MathF.Sqrt(segLenSq);
+        var rawT   = Vector3.Dot(flatCurr - flatStart, flatSeg) / segLenSq;
+
+        if (rawT <= 0f || rawT > 1.0f + (1.5f / segLen))
+            return false;
+
+        var t            = Math.Clamp(rawT, 0f, 1f);
+        var closestXZ    = flatStart + (flatSeg * t);
+        var lateralError = Vector3.Distance(flatCurr, closestXZ);
+
+        if (lateralError > maxLateralError)
+            return false;
+
+        var segMinY = MathF.Min(stepStart.Y, stepEnd.Y);
+        var segMaxY = MathF.Max(stepStart.Y, stepEnd.Y);
+
+        if (segMaxY - segMinY > 0.5f)
+        {
+            return currentPosition.Y >= segMinY - maxDyBelow &&
+                   currentPosition.Y <= segMaxY + maxDyAbove;
+        }
+
+        var expectedY = stepStart.Y + ((stepEnd.Y - stepStart.Y) * t);
+        return currentPosition.Y >= expectedY - maxDyBelow &&
+               currentPosition.Y <= expectedY + maxDyAbove;
+    }
+
+    public static bool TryResolvePostJumpAdvanceIndex
+    (
+        IReadOnlyList<NavigationStep> steps,
+        int                           jumpStepIndex,
+        Vector3                       currentPosition,
+        Vector3                       previousPosition,
+        float                         jumpLandMaxDyBelow,
+        out int                       nextIndex
+    )
+    {
+        nextIndex = 0;
+
+        if (jumpStepIndex < 0 || jumpStepIndex >= steps.Count)
+            return false;
+
+        var jumpStep = steps[jumpStepIndex];
+
+        if (jumpStep.Action != NavigationActionKind.Jump)
+            return false;
+
+        var flatJumpStart = jumpStep.Start with { Y = 0f };
+        var flatJumpEnd   = jumpStep.End with { Y = 0f };
+        var flatCurr      = currentPosition with { Y = 0f };
+        var flatPrev      = previousPosition with { Y = 0f };
+        var dxJump        = currentPosition.X - jumpStep.End.X;
+        var dzJump        = currentPosition.Z - jumpStep.End.Z;
+
+        if ((dxJump * dxJump) + (dzJump * dzJump) > 18.0f * 18.0f)
+            return false;
+
+        var atOrAboveCrest = currentPosition.Y >= jumpStep.End.Y - jumpLandMaxDyBelow;
+        var jumpDirXZ      = flatJumpEnd - flatJumpStart;
+        var crossedCrest   = jumpDirXZ.LengthSquared() > 0.01f &&
+                             Vector3.Dot(flatCurr - flatJumpEnd, Vector3.Normalize(jumpDirXZ)) > 0.25f;
+
+        if (!atOrAboveCrest && !crossedCrest)
+            return false;
+
+        var maxIndex           = Math.Min(steps.Count - 1, jumpStepIndex + 8);
+        var bestNextIndex      = jumpStepIndex;
+        var cumulativeWalkDist = 0f;
+        var dyBelowFloor       = MathF.Max(jumpLandMaxDyBelow, 0.60f);
+
+        for (var k = jumpStepIndex + 1; k <= maxIndex; ++k)
+        {
+            var cand = steps[k];
+
+            if (cand.Action is not (NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Land))
+                break;
+
+            var      candIsFinal = k == steps.Count - 1;
+            Vector3? candNextEnd = k + 1 < steps.Count ?
+                                       steps[k + 1].End :
+                                       null;
+            var candEndFlat = cand.End with { Y = 0f };
+
+            if (cand.Action == NavigationActionKind.Drop)
+            {
+                var dropTol = MathF.Max(0.25f, cand.Tolerance);
+                var dyDrop  = MathF.Abs(cand.End.Y - currentPosition.Y);
+                var reachedDrop = (dyDrop <= 1.5f && DistanceToLineSegment(candEndFlat, flatPrev, flatCurr) <= dropTol) ||
+                                  (!candIsFinal &&
+                                   dyDrop <= 1.5f &&
+                                   HasPassedJumpLanding(currentPosition, cand.Start, cand.End, candNextEnd, 6.0f, 2.0f));
+
+                if (reachedDrop)
+                    bestNextIndex = Math.Max(bestNextIndex, k + 1);
+            }
+            else if (cand.Action == NavigationActionKind.Walk && !candIsFinal)
+            {
+                var candMaxY = MathF.Max(cand.Start.Y, cand.End.Y);
+                var floorRef = candNextEnd is { } nextEnd ?
+                                   MathF.Min(cand.End.Y, nextEnd.Y) :
+                                   cand.End.Y;
+
+                if (currentPosition.Y >= floorRef - MathF.Max(jumpLandMaxDyBelow, 0.85f) &&
+                    currentPosition.Y <= candMaxY + 1.2f                                 &&
+                    (DistanceToLineSegment(candEndFlat, flatPrev, flatCurr) <= 0.35f ||
+                     HasPassedJumpLanding(currentPosition, cand.Start, cand.End, candNextEnd, 10.0f, 2.5f)))
+                {
+                    bestNextIndex = Math.Max(bestNextIndex, k + 1);
+                }
+            }
+
+            if (cand.Action is NavigationActionKind.Walk or NavigationActionKind.Land &&
+                IsProgressingAlongPostJumpGroundSegment
+                (
+                    currentPosition,
+                    cand.Start,
+                    cand.End,
+                    2.5f,
+                    dyBelowFloor,
+                    1.2f
+                ))
+            {
+                bestNextIndex = Math.Max(bestNextIndex, k);
+            }
+
+            if (cand.Action == NavigationActionKind.Walk)
+            {
+                var dx      = cand.End.X - cand.Start.X;
+                var dz      = cand.End.Z - cand.Start.Z;
+                var segDist = MathF.Sqrt((dx * dx) + (dz * dz));
+                cumulativeWalkDist += segDist;
+
+                if (cumulativeWalkDist > 18.0f)
+                    break;
+            }
+        }
+
+        if (bestNextIndex <= jumpStepIndex)
+            return false;
+
+        nextIndex = bestNextIndex;
+        return true;
     }
 
     public static bool IsProgressingAlongGroundSegment

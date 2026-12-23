@@ -35,6 +35,27 @@ public sealed class GroundPlanner : IGroundPlanner
         []
     );
 
+    private static readonly DtQueryDefaultFilter NoJumpTraversableFilter = new
+    (
+        (int)(NavmeshPolyFlags.AllTraversable & ~NavmeshPolyFlags.GeneratedUpwardJump),
+        (int)NavmeshPolyFlags.Unreachable,
+        []
+    );
+
+    private const float LOCAL_ANCHOR_RADIUS = 15f;
+
+    private const int LOCAL_BYPASS_MAX_ITERATIONS = 4096;
+
+    private const float JUMP_BASE_BYPASS_MARGIN = 2.2f;
+
+    private const float JUMP_EXTRA_HEIGHT_MARGIN_THRESHOLD = 1.0f;
+
+    private const float JUMP_EXTRA_HEIGHT_MARGIN_PER_METER = 3.0f;
+
+    private const float DROP_BYPASS_MARGIN = 0.3f;
+
+    private const float LOCAL_CLUSTER_MAX_CONNECTOR_WALK = 4.0f;
+
     private readonly record struct OverlayEdge
     (
         long        TargetPolyRef,
@@ -175,6 +196,7 @@ public sealed class GroundPlanner : IGroundPlanner
                 endSys,
                 heuristicWeight,
                 request.Avoidance,
+                TraversableFilter,
                 nodes,
                 openSet
             );
@@ -212,6 +234,8 @@ public sealed class GroundPlanner : IGroundPlanner
                 return NavigationPath.Failed(NavigationMode.Ground, request.Destination, request.DestinationTolerance);
         }
 
+        steps = RefineUnnecessaryJumpSegments(mesh, query, steps, request.Avoidance, request.DestinationTolerance, cancel);
+
         var finalDest = steps[^1].End;
         var status = ResolveStatus
         (
@@ -241,6 +265,7 @@ public sealed class GroundPlanner : IGroundPlanner
         Vector3                      endPos,
         float                        heuristicWeight,
         AvoidanceConstraint?         avoidance,
+        DtQueryDefaultFilter         filter,
         Dictionary<long, SearchNode> nodes,
         PriorityQueue<long, float>   openSet
     )
@@ -257,7 +282,7 @@ public sealed class GroundPlanner : IGroundPlanner
 
             mesh.GetTileAndPolyByRefUnsafe(neighborRef, out var nextTile, out var nextPoly);
 
-            if (!TraversableFilter.PassFilter(neighborRef, nextTile, nextPoly))
+            if (!filter.PassFilter(neighborRef, nextTile, nextPoly))
                 continue;
 
             nodes.TryGetValue(neighborRef, out var existing);
@@ -268,7 +293,10 @@ public sealed class GroundPlanner : IGroundPlanner
             var currentArea = (NavmeshArea)poly.GetArea();
             var nextArea    = (NavmeshArea)nextPoly.GetArea();
             var areaWeight  = GetAreaCostWeight(currentArea);
-            var stepCost    = (Vector3.Distance(current.Position, nextPos) * areaWeight) + GetAreaTransitionPenalty(currentArea, nextArea);
+            var heightPenalty = currentArea == NavmeshArea.GeneratedUpwardJump ?
+                                    MathF.Max(0f, (nextPos.Y - current.Position.Y) - 1.0f) * 2.5f :
+                                    0f;
+            var stepCost   = (Vector3.Distance(current.Position, nextPos) * areaWeight) + heightPenalty + GetAreaTransitionPenalty(currentArea, nextArea);
             var avoidCost   = ComputeAvoidancePenalty(current.Position, nextPos, avoidance);
             var tentativeG  = current.G + stepCost + avoidCost;
             var isGoal      = neighborRef == endRef;
@@ -520,6 +548,315 @@ public sealed class GroundPlanner : IGroundPlanner
             )
         );
 
+    private static List<NavigationStep> RefineUnnecessaryJumpSegments
+    (
+        DtNavMesh            mesh,
+        DtNavMeshQuery       query,
+        List<NavigationStep> steps,
+        AvoidanceConstraint? avoidance,
+        float                finalDestinationTolerance,
+        CancellationToken    cancel
+    )
+    {
+        var hasAutoJump = false;
+
+        foreach (var s in steps)
+        {
+            if (IsAutoJump(s))
+            {
+                hasAutoJump = true;
+                break;
+            }
+        }
+
+        if (!hasAutoJump)
+            return steps;
+
+        var output = new List<NavigationStep>(steps.Count);
+        var i      = 0;
+
+        while (i < steps.Count)
+        {
+            cancel.ThrowIfCancellationRequested();
+
+            if (!IsAutoJump(steps[i]))
+            {
+                output.Add(steps[i]);
+                i++;
+                continue;
+            }
+
+            // Expand contiguous auto-generated Jump/Drop cluster (allowing short connector Walks between them).
+            var clusterStart = i;
+            var clusterEnd   = i;
+
+            while (clusterEnd + 1 < steps.Count)
+            {
+                var next = steps[clusterEnd + 1];
+
+                if (IsAutoJump(next) || IsAutoDrop(next))
+                {
+                    clusterEnd++;
+                    continue;
+                }
+
+                if (IsAutoWalk(next)                                              &&
+                    MeasureHorizontalLength(next) <= LOCAL_CLUSTER_MAX_CONNECTOR_WALK &&
+                    clusterEnd + 2 < steps.Count                                  &&
+                    (IsAutoJump(steps[clusterEnd + 2]) || IsAutoDrop(steps[clusterEnd + 2])))
+                {
+                    clusterEnd += 2;
+                    continue;
+                }
+
+                break;
+            }
+
+            // Collect backward walk anchor from output tail up to LOCAL_ANCHOR_RADIUS.
+            var             savedBackCount = 0;
+            var             backDist       = 0f;
+            NavigationStep? prefixStep     = null;
+            var             backSteps      = new List<NavigationStep>();
+            var             anchorStart    = steps[clusterStart].Start;
+
+            while (output.Count - savedBackCount > 0 && backDist < LOCAL_ANCHOR_RADIUS)
+            {
+                var idx  = output.Count - 1 - savedBackCount;
+                var prev = output[idx];
+
+                if (!IsAutoWalk(prev))
+                    break;
+
+                var len       = MeasureHorizontalLength(prev);
+                var remaining = LOCAL_ANCHOR_RADIUS - backDist;
+
+                if (len > remaining && len > 1e-4f)
+                {
+                    var t          = (len - remaining) / len;
+                    var splitPoint = Vector3.Lerp(prev.Start, prev.End, t);
+                    prefixStep     = prev with { End = splitPoint, Tolerance = 0f };
+                    backSteps.Add(prev with { Start = splitPoint });
+                    anchorStart = splitPoint;
+                    savedBackCount++;
+                    break;
+                }
+
+                backSteps.Add(prev);
+                backDist    += len;
+                anchorStart  = prev.Start;
+                savedBackCount++;
+            }
+
+            backSteps.Reverse();
+
+            // Collect forward walk anchor after clusterEnd up to LOCAL_ANCHOR_RADIUS.
+            var             fwdDist      = 0f;
+            var             nextIndex    = clusterEnd + 1;
+            NavigationStep? suffixStep   = null;
+            var             fwdSteps     = new List<NavigationStep>();
+            var             anchorEnd    = steps[clusterEnd].End;
+
+            while (nextIndex < steps.Count && fwdDist < LOCAL_ANCHOR_RADIUS)
+            {
+                var next = steps[nextIndex];
+
+                if (!IsAutoWalk(next))
+                    break;
+
+                var len       = MeasureHorizontalLength(next);
+                var remaining = LOCAL_ANCHOR_RADIUS - fwdDist;
+
+                if (len > remaining && len > 1e-4f)
+                {
+                    var t          = remaining / len;
+                    var splitPoint = Vector3.Lerp(next.Start, next.End, t);
+                    fwdSteps.Add(next with { End = splitPoint, Tolerance = 0f });
+                    suffixStep = next with { Start = splitPoint };
+                    anchorEnd  = splitPoint;
+                    nextIndex++;
+                    break;
+                }
+
+                fwdSteps.Add(next);
+                fwdDist   += len;
+                anchorEnd  = next.End;
+                nextIndex++;
+            }
+
+            // Compute horizontal distance and bypass margin for the jump cluster segment.
+            var segmentJumpXZ    = 0f;
+            var jumpMargin       = 0f;
+            var segmentDropCount = 0;
+
+            foreach (var s in backSteps)
+                segmentJumpXZ += MeasureHorizontalLength(s);
+
+            for (var k = clusterStart; k <= clusterEnd; ++k)
+            {
+                var s = steps[k];
+                segmentJumpXZ += MeasureHorizontalLength(s);
+
+                if (s.Action == NavigationActionKind.Jump)
+                    jumpMargin += JUMP_BASE_BYPASS_MARGIN + (MathF.Max(0f, (s.End.Y - s.Start.Y) - JUMP_EXTRA_HEIGHT_MARGIN_THRESHOLD) * JUMP_EXTRA_HEIGHT_MARGIN_PER_METER);
+                else if (s.Action == NavigationActionKind.Drop)
+                    segmentDropCount++;
+            }
+
+            foreach (var s in fwdSteps)
+                segmentJumpXZ += MeasureHorizontalLength(s);
+
+            var maxAllowedCost = segmentJumpXZ + jumpMargin + (segmentDropCount * DROP_BYPASS_MARGIN) + 6.0f;
+            var isFinalCluster = nextIndex == steps.Count && suffixStep == null;
+            var localTol       = isFinalCluster ? finalDestinationTolerance : 0f;
+
+            if (TryPlanLocalNoJumpSegment(mesh, query, anchorStart, anchorEnd, avoidance, localTol, maxAllowedCost, cancel, out var localSteps))
+            {
+                var localDropCount = 0;
+                var localWalkXZ    = 0f;
+
+                foreach (var s in localSteps)
+                {
+                    localWalkXZ += MeasureHorizontalLength(s);
+
+                    if (s.Action == NavigationActionKind.Drop)
+                        localDropCount++;
+                }
+
+                var effectiveMargin = jumpMargin + (Math.Max(0, segmentDropCount - localDropCount) * DROP_BYPASS_MARGIN);
+
+                if (localWalkXZ <= segmentJumpXZ + effectiveMargin)
+                {
+                    output.RemoveRange(output.Count - savedBackCount, savedBackCount);
+
+                    if (prefixStep is { } pre)
+                        output.Add(pre);
+
+                    output.AddRange(localSteps);
+
+                    if (suffixStep is { } suf)
+                        output.Add(suf);
+
+                    i = nextIndex;
+                    continue;
+                }
+            }
+
+            // Not replaced: keep original cluster and advance past it untouched.
+            for (var k = clusterStart; k <= clusterEnd; ++k)
+                output.Add(steps[k]);
+
+            i = clusterEnd + 1;
+        }
+
+        return output;
+    }
+
+    private static bool TryPlanLocalNoJumpSegment
+    (
+        DtNavMesh                mesh,
+        DtNavMeshQuery           query,
+        Vector3                  anchorStart,
+        Vector3                  anchorEnd,
+        AvoidanceConstraint?     avoidance,
+        float                    finalTolerance,
+        float                    maxAllowedCost,
+        CancellationToken        cancel,
+        out List<NavigationStep> localSteps
+    )
+    {
+        localSteps = [];
+
+        if (!TrySnapGround(query, anchorStart, out var startRef, out var startPt) ||
+            !TrySnapGround(query, anchorEnd,   out var endRef,   out var endPt))
+            return false;
+
+        var startSys = startPt.ToSystem();
+        var endSys   = endPt.ToSystem();
+
+        if (startRef == endRef)
+        {
+            localSteps.Add(new(NavigationActionKind.Walk, startSys, endSys, finalTolerance));
+            return true;
+        }
+
+        var openSet     = new PriorityQueue<long, float>();
+        var nodes       = new Dictionary<long, SearchNode>(128);
+        var startH      = Vector3.Distance(startSys, endSys);
+        var startNode   = new SearchNode(startRef, startSys, 0, null, 0f, startH);
+        nodes[startRef] = startNode;
+        openSet.Enqueue(startRef, startH);
+
+        SearchNode? goalNode   = null;
+        var         iterations = 0;
+
+        while (openSet.Count > 0 && iterations < LOCAL_BYPASS_MAX_ITERATIONS)
+        {
+            if ((iterations & 255) == 0)
+                cancel.ThrowIfCancellationRequested();
+
+            iterations++;
+
+            var currentRef = openSet.Dequeue();
+            var current    = nodes[currentRef];
+
+            if (current.Closed)
+                continue;
+
+            if (current.F > maxAllowedCost)
+                break;
+
+            current.Closed = true;
+
+            if (currentRef == endRef)
+            {
+                goalNode = current;
+                break;
+            }
+
+            ExpandPhysicalNeighbors
+            (
+                mesh,
+                query,
+                current,
+                endRef,
+                endSys,
+                1f,
+                avoidance,
+                NoJumpTraversableFilter,
+                nodes,
+                openSet
+            );
+        }
+
+        if (goalNode == null)
+            return false;
+
+        var trace    = ReconstructTrace(nodes, goalNode);
+        var corridor = new List<long>(trace.Count);
+
+        foreach (var item in trace)
+            corridor.Add(item.PolyRef);
+
+        AppendCorridorSteps(mesh, query, startSys, endSys, corridor, finalTolerance, avoidance, cancel, localSteps);
+        return localSteps.Count > 0;
+    }
+
+    private static bool IsAutoJump(NavigationStep step) =>
+        step.Action == NavigationActionKind.Jump && step.MetadataID == 0;
+
+    private static bool IsAutoDrop(NavigationStep step) =>
+        step.Action == NavigationActionKind.Drop && step.MetadataID == 0;
+
+    private static bool IsAutoWalk(NavigationStep step) =>
+        step.Action == NavigationActionKind.Walk && step.MetadataID == 0;
+
+    private static float MeasureHorizontalLength(NavigationStep step)
+    {
+        var dx = step.End.X - step.Start.X;
+        var dz = step.End.Z - step.Start.Z;
+        return MathF.Sqrt((dx * dx) + (dz * dz));
+    }
+
     private static NavigationActionKind MapLogicalAction
     (
         LogicalLinkKind kind
@@ -542,7 +879,7 @@ public sealed class GroundPlanner : IGroundPlanner
             NavmeshArea.Ground              => 1.0f,
             NavmeshArea.Water               => 2.0f,
             NavmeshArea.GeneratedDropDown   => 1.05f,
-            NavmeshArea.GeneratedUpwardJump => 1.10f,
+            NavmeshArea.GeneratedUpwardJump => 1.20f,
             NavmeshArea.Shortcut            => 1.15f,
             _                               => 1.0f
         };
@@ -556,7 +893,7 @@ public sealed class GroundPlanner : IGroundPlanner
         {
             NavmeshArea.Water when fromArea != NavmeshArea.Water => 4.0f,
             NavmeshArea.GeneratedDropDown                        => 0.5f,
-            NavmeshArea.GeneratedUpwardJump                      => 0.8f,
+            NavmeshArea.GeneratedUpwardJump                      => 1.6f,
             _                                                    => 0f
         };
 
