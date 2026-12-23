@@ -1761,6 +1761,29 @@ public sealed class NavigationEngineTests
     }
 
     [Fact]
+    public void DropTargetContinuesAlongPathAfterPassingLanding()
+    {
+        var walkIn = new NavigationStep(NavigationActionKind.Walk, new(-5f, 4f, 0f), new(0f, 4f, 0f), 0f);
+        var drop   = new NavigationStep(NavigationActionKind.Drop, new(0f, 4f, 0f), new(2.5f, 0f, 0f), 0f);
+        var walk   = new NavigationStep(NavigationActionKind.Walk, new(2.5f, 0f, 0f), new(6f, 0f, 6f), 0f);
+        var jump   = new NavigationStep(NavigationActionKind.Jump, new(2.5f, 0f, 0f), new(4f, 1f, 0f), 0f);
+
+        // Still short of the landing: steer to it.
+        Assert.Equal(drop.End, WaypointProgressionMath.ResolveDropTarget([walkIn, drop, walk], 1, new(1f, 3.8f, 0f)));
+
+        // Past the landing but still high up: keep heading along the path instead of turning back.
+        Assert.Equal(walk.End, WaypointProgressionMath.ResolveDropTarget([walkIn, drop, walk], 1, new(2.6f, 2.5f, 0f)));
+
+        // Nothing walkable beyond the landing: brake over it.
+        Assert.Equal(drop.End, WaypointProgressionMath.ResolveDropTarget([walkIn, drop], 1, new(2.8f, 2.5f, 0f)));
+        Assert.Equal(drop.End, WaypointProgressionMath.ResolveDropTarget([walkIn, drop, jump], 1, new(2.8f, 2.5f, 0f)));
+
+        // Past a short final walk as well: brake over the destination, not the drop landing.
+        var shortWalk = new NavigationStep(NavigationActionKind.Walk, new(2.5f, 0f, 0f), new(3f, 0f, 0f), 0f);
+        Assert.Equal(shortWalk.End, WaypointProgressionMath.ResolveDropTarget([walkIn, drop, shortWalk], 1, new(3.4f, 2f, 0f)));
+    }
+
+    [Fact]
     public void WaypointProgressionMathAirborneJumpTargetHandlesOvershootAndVerticalDrops()
     {
         var jump = new NavigationStep(NavigationActionKind.Jump, new(0f, 0f, 0f), new(2f, 1f, 0f), 0.25f);

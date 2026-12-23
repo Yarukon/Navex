@@ -151,6 +151,8 @@ public sealed class NavigationMoveExecutor
 
     private int stuckRetryCount;
 
+    private int dropPassedStepIndex = -1;
+
     private long nextJumpAllowedTimestamp;
 
     private long nextTakeoffAllowedTimestamp;
@@ -710,6 +712,7 @@ public sealed class NavigationMoveExecutor
         activePath            = path;
         activeStepIndex       = 0;
         landingDepthStepIndex = -1;
+        dropPassedStepIndex   = -1;
         previousPosition      = startPos;
         takeoffGroundY        = null;
         recoveryClimbTargetY  = null;
@@ -853,6 +856,10 @@ public sealed class NavigationMoveExecutor
                        airborneTarget :
                        null;
         }
+
+        if (step.Action == NavigationActionKind.Drop &&
+            !IsFlying)
+            return WaypointProgressionMath.ResolveDropTarget(activePath.Steps, stepIdx, currentPos);
 
         return step.End;
     }
@@ -2053,6 +2060,11 @@ public sealed class NavigationMoveExecutor
                 };
         }
 
+        if (step.Action == NavigationActionKind.Drop &&
+            !IsFlying                                &&
+            activePath != null)
+            return ResolveDropDriveTarget(step, currentPos, activePath.Steps);
+
         var target = step.End;
 
         if (IsFlying &&
@@ -2118,6 +2130,28 @@ public sealed class NavigationMoveExecutor
         }
         else
             landContactTimestamp = 0;
+
+        return target;
+    }
+
+    private Vector3 ResolveDropDriveTarget
+    (
+        NavigationStep                step,
+        Vector3                       currentPos,
+        IReadOnlyList<NavigationStep> steps
+    )
+    {
+        var target = WaypointProgressionMath.ResolveDropTarget(steps, activeStepIndex, currentPos);
+
+        if (target              != step.End &&
+            dropPassedStepIndex != activeStepIndex)
+        {
+            dropPassedStepIndex = activeStepIndex;
+            log.Debug
+            (
+                $"[NavigationMoveExecutor] 下落越过落点，继续前进: Pos={currentPos:f2}, Landing={step.End:f2}, Height={currentPos.Y - step.End.Y:f2}, Next={target:f2}, Speed={gameControl.GetCurrentMoveSpeed():f2}"
+            );
+        }
 
         return target;
     }

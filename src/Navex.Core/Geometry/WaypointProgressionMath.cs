@@ -203,6 +203,29 @@ public static class WaypointProgressionMath
     }
 
     /// <summary>
+    ///     Returns the steering target of a drop: its landing until passed, then the ground path beyond it.
+    ///     Brakes over the last reachable node when the path ends or needs another action.
+    /// </summary>
+    public static Vector3 ResolveDropTarget
+    (
+        IReadOnlyList<NavigationStep> steps,
+        int                           dropStepIndex,
+        Vector3                       currentPosition
+    )
+    {
+        if (TryResolveAirborneJumpTarget(steps, dropStepIndex, currentPosition, out var target))
+            return target;
+
+        var lastIndex = dropStepIndex;
+
+        while (lastIndex + 1 < steps.Count &&
+               steps[lastIndex + 1].Action is NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Land)
+            lastIndex++;
+
+        return steps[lastIndex].End;
+    }
+
+    /// <summary>
     ///     Computes the distances to the landing node at which a jump should launch.
     ///     A finite <paramref name="landingDepth" /> is the walkable depth past that node; launch moves back when the arc would overshoot it.
     /// </summary>
