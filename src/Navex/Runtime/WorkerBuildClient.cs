@@ -47,7 +47,8 @@ public sealed class WorkerBuildClient
         BuildScene         scene,
         GroundBuildOptions options,
         Action<double>?    onProgress,
-        CancellationToken  cancel
+        CancellationToken  cancel,
+        string?            baseGroundPath = null
     )
     {
         var outputPath = CreateTempPath(cacheKey, "ground.nvx");
@@ -64,7 +65,9 @@ public sealed class WorkerBuildClient
                                null :
                                (_, progress) => onProgress(progress),
                            null,
-                           cancel
+                           cancel,
+                           baseGroundPath,
+                           null
                        );
 
         return string.IsNullOrWhiteSpace(response.GroundOutputPath) ||
@@ -79,7 +82,8 @@ public sealed class WorkerBuildClient
         BuildScene         scene,
         FlightBuildOptions options,
         Action<double>?    onProgress,
-        CancellationToken  cancel
+        CancellationToken  cancel,
+        string?            baseFlightPath = null
     )
     {
         var outputPath = CreateTempPath(cacheKey, "flight.nvx");
@@ -96,7 +100,9 @@ public sealed class WorkerBuildClient
                                null :
                                (_, progress) => onProgress(progress),
                            null,
-                           cancel
+                           cancel,
+                           null,
+                           baseFlightPath
                        );
 
         return string.IsNullOrWhiteSpace(response.FlightOutputPath) ||
@@ -114,7 +120,9 @@ public sealed class WorkerBuildClient
         Action<double>?    onGroundProgress,
         Action<FileInfo>?  onGroundReady,
         Action<double>?    onFlightProgress,
-        CancellationToken  cancel
+        CancellationToken  cancel,
+        string?            baseGroundPath = null,
+        string?            baseFlightPath = null
     )
     {
         var groundOutputPath = CreateTempPath(cacheKey, "ground.nvx");
@@ -142,7 +150,9 @@ public sealed class WorkerBuildClient
                                }
                            },
                            onGroundReady,
-                           cancel
+                           cancel,
+                           baseGroundPath,
+                           baseFlightPath
                        );
 
         return string.IsNullOrWhiteSpace(response.FlightOutputPath) ||
@@ -162,7 +172,9 @@ public sealed class WorkerBuildClient
         FlightBuildOptions?              flightOptions,
         Action<BuildTargetKind, double>? onProgress,
         Action<FileInfo>?                onGroundReady,
-        CancellationToken                cancel
+        CancellationToken                cancel,
+        string?                          baseGroundPath = null,
+        string?                          baseFlightPath = null
     )
     {
         paths.WorkerStateDirectory.Create();
@@ -197,7 +209,9 @@ public sealed class WorkerBuildClient
             groundOutputPath,
             flightOutputPath,
             groundOptions,
-            flightOptions
+            flightOptions,
+            baseGroundPath,
+            baseFlightPath
         );
 
         await File.WriteAllTextAsync(manifestPath, JsonSerializer.Serialize(manifest, JsonOptions), new UTF8Encoding(false), cancel);

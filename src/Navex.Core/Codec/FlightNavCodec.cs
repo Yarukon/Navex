@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Navex.Core.Build;
 using Navex.Core.Data;
 using Navex.Core.Data.Flight;
 using ZstdSharp;
@@ -13,7 +14,11 @@ public sealed class FlightNavCodec : IFlightNavCodec
 {
     public const uint MAGIC = 0x4658564Eu;
 
-    public const int FORMAT_VERSION = 3;
+    public const uint FOOTER_MAGIC = 0x4646584Eu;
+
+    public const int FORMAT_VERSION = 4;
+
+    private const int TRAILER_BYTES = sizeof(long) + sizeof(uint);
 
     private const int ZSTD_COMPRESSION_LEVEL = 2;
 
@@ -147,7 +152,16 @@ public sealed class FlightNavCodec : IFlightNavCodec
 
         foreach (var chunk in chunks)
             writer.BaseStream.Write(chunk.Data, 0, chunk.CompressedBytes);
+
+        if (data.Fingerprint != null)
+            WriteFooter(writer, data.Fingerprint);
     }
+
+    public static bool IsSupportedFormatVersion
+    (
+        int formatVersion
+    ) =>
+        formatVersion is >= 3 and <= FORMAT_VERSION;
 
     public NavCodecReadResult<FlightNavData>? TryRead
     (
@@ -155,6 +169,203 @@ public sealed class FlightNavCodec : IFlightNavCodec
         int               expectedCustomizationVersion,
         string            expectedBuildSignature,
         CancellationToken cancel = default
+    ) =>
+        TryReadCore(reader, expectedCustomizationVersion, expectedBuildSignature, true, cancel);
+
+    public NavCodecReadResult<FlightNavData>? TryReadWithoutVersionCheck
+    (
+        BinaryReader      reader,
+        CancellationToken cancel = default
+    ) =>
+        TryReadCore(reader, 0, string.Empty, false, cancel);
+
+    public static FlightSceneFingerprint? TryReadFingerprint
+    (
+        Stream stream,
+        int    expectedCustomizationVersion,
+        string expectedBuildSignature
+    )
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        EnsureLittleEndian();
+
+        if (!stream.CanSeek || stream.Length < sizeof(uint) + sizeof(int))
+            return null;
+
+        stream.Position = 0;
+        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, true);
+
+        var magic         = reader.ReadUInt32();
+        var formatVersion = reader.ReadInt32();
+
+        if (magic != MAGIC || formatVersion != FORMAT_VERSION)
+            return null;
+
+        _ = reader.ReadString();
+        var customizationVersion = reader.ReadInt32();
+        var buildSignature       = reader.ReadString();
+
+        if (customizationVersion != expectedCustomizationVersion ||
+            !string.Equals(buildSignature, expectedBuildSignature, StringComparison.Ordinal))
+            return null;
+
+        return TryReadFooter(stream, reader);
+    }
+
+    public static (FlightVolume Volume, FlightSceneFingerprint Fingerprint)? TryReadVolumeForReuse
+    (
+        Stream            stream,
+        int               expectedCustomizationVersion,
+        string            expectedBuildSignature,
+        CancellationToken cancel = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        EnsureLittleEndian();
+
+        if (!stream.CanSeek || stream.Length < sizeof(uint) + sizeof(int) + TRAILER_BYTES)
+            return null;
+
+        stream.Position = 0;
+        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, true);
+
+        var magic         = reader.ReadUInt32();
+        var formatVersion = reader.ReadInt32();
+
+        if (magic != MAGIC || formatVersion != FORMAT_VERSION)
+            return null;
+
+        _ = reader.ReadString();
+        var customizationVersion = reader.ReadInt32();
+        var buildSignature       = reader.ReadString();
+
+        if (customizationVersion != expectedCustomizationVersion ||
+            !string.Equals(buildSignature, expectedBuildSignature, StringComparison.Ordinal))
+            return null;
+
+        var boundsMin      = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+        var leafCellSize   = reader.ReadSingle();
+        var leafCellHeight = reader.ReadSingle();
+        var l0CountX       = reader.ReadInt32();
+        var l0CountY       = reader.ReadInt32();
+        var l0CountZ       = reader.ReadInt32();
+        _ = reader.ReadInt32();
+
+        var l0Len = reader.ReadInt32();
+        var l1Len = reader.ReadInt32();
+        var l2Len = reader.ReadInt32();
+        _ = reader.ReadInt32();
+        _ = reader.ReadInt32();
+        _ = reader.ReadInt32();
+        _ = reader.ReadInt32();
+        _ = reader.ReadInt32();
+        _ = reader.ReadInt32();
+        var chunkCount = reader.ReadInt32();
+
+        if (l0CountX <= 0 || l0CountY <= 0 || l0CountZ <= 0 || chunkCount < 0)
+            return null;
+
+        var volumeEntries = new List<ChunkEntry>();
+
+        for (var i = 0; i < chunkCount; ++i)
+        {
+            var entry = new ChunkEntry
+            (
+                reader.ReadInt64(),
+                reader.ReadInt32(),
+                reader.ReadInt32(),
+                reader.ReadInt32(),
+                reader.ReadInt32()
+            );
+
+            if (entry.TargetArray is TARGET_L0_CELLS or TARGET_L1_CELLS or TARGET_L2_BITS)
+                volumeEntries.Add(entry);
+        }
+
+        var fingerprint = TryReadFooter(stream, reader);
+
+        if (fingerprint == null ||
+            fingerprint.L0CountX != l0CountX ||
+            fingerprint.L0CountY != l0CountY ||
+            fingerprint.L0CountZ != l0CountZ)
+            return null;
+
+        var l0Cells = l0Len > 0 ?
+                          GC.AllocateUninitializedArray<int>(l0Len) :
+                          [];
+        var l1Cells = l1Len > 0 ?
+                          GC.AllocateUninitializedArray<int>(l1Len) :
+                          [];
+        var l2Bits = l2Len > 0 ?
+                         GC.AllocateUninitializedArray<ulong>(l2Len) :
+                         [];
+
+        if (volumeEntries.Count > 0)
+        {
+            var blockStart = volumeEntries[0].Offset;
+            var blockEnd   = volumeEntries[0].Offset + volumeEntries[0].CompressedBytes;
+
+            for (var i = 1; i < volumeEntries.Count; ++i)
+            {
+                blockStart = Math.Min(blockStart, volumeEntries[i].Offset);
+                blockEnd   = Math.Max(blockEnd,   volumeEntries[i].Offset + volumeEntries[i].CompressedBytes);
+            }
+
+            var blockLength    = checked((int)(blockEnd - blockStart));
+            var compressedPool = ArrayPool<byte>.Shared.Rent(blockLength);
+
+            try
+            {
+                stream.Position = blockStart;
+                stream.ReadExactly(compressedPool.AsSpan(0, blockLength));
+
+                var concurrency = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+
+                Parallel.For
+                (
+                    0,
+                    volumeEntries.Count,
+                    new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = concurrency,
+                        CancellationToken      = cancel
+                    },
+                    () => new Decompressor(),
+                    (i, _, decompressor) =>
+                    {
+                        var entry       = volumeEntries[i];
+                        var localOffset = checked((int)(entry.Offset - blockStart));
+                        var src         = compressedPool.AsSpan(localOffset, entry.CompressedBytes);
+                        var dst = entry.TargetArray switch
+                        {
+                            TARGET_L0_CELLS => MemoryMarshal.AsBytes(l0Cells.AsSpan()),
+                            TARGET_L1_CELLS => MemoryMarshal.AsBytes(l1Cells.AsSpan()),
+                            TARGET_L2_BITS  => MemoryMarshal.AsBytes(l2Bits.AsSpan()),
+                            _               => throw new ArgumentOutOfRangeException(nameof(entry.TargetArray))
+                        };
+                        DecompressChunk(decompressor, src, dst.Slice(entry.TargetByteOffset, entry.UncompressedBytes));
+                        return decompressor;
+                    },
+                    decompressor => decompressor.Dispose()
+                );
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(compressedPool);
+            }
+        }
+
+        var volume = new FlightVolume(boundsMin, leafCellSize, leafCellHeight, l0CountX, l0CountY, l0CountZ, l0Cells, l1Cells, l2Bits);
+        return (volume, fingerprint);
+    }
+
+    private NavCodecReadResult<FlightNavData>? TryReadCore
+    (
+        BinaryReader      reader,
+        int               expectedCustomizationVersion,
+        string            expectedBuildSignature,
+        bool              validateVersion,
+        CancellationToken cancel
     )
     {
         ArgumentNullException.ThrowIfNull(reader);
@@ -168,16 +379,16 @@ public sealed class FlightNavCodec : IFlightNavCodec
         var magic         = reader.ReadUInt32();
         var formatVersion = reader.ReadInt32();
 
-        if (magic         != MAGIC ||
-            formatVersion != FORMAT_VERSION)
+        if (magic != MAGIC || !IsSupportedFormatVersion(formatVersion))
             return null;
 
         var cacheKey             = reader.ReadString();
         var customizationVersion = reader.ReadInt32();
         var buildSignature       = reader.ReadString();
 
-        if (customizationVersion != expectedCustomizationVersion ||
-            !string.Equals(buildSignature, expectedBuildSignature, StringComparison.Ordinal))
+        if (validateVersion &&
+            (customizationVersion != expectedCustomizationVersion ||
+             !string.Equals(buildSignature, expectedBuildSignature, StringComparison.Ordinal)))
             return null;
 
         var boundsMin      = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
@@ -306,12 +517,112 @@ public sealed class FlightNavCodec : IFlightNavCodec
             }
         }
 
+        FlightSceneFingerprint? fingerprint = null;
+
+        if (formatVersion >= 4 && reader.BaseStream.CanSeek)
+            fingerprint = TryReadFooter(reader.BaseStream, reader);
+
         var volume   = new FlightVolume(boundsMin, leafCellSize, leafCellHeight, l0CountX, l0CountY, l0CountZ, l0Cells, l1Cells, l2Bits);
         var graph    = new FlightGraph(nodes, portals, l0NodeLookup, l1NodeLookup, l2SplitRanges, l2SplitSeeds, componentCount);
         var metadata = new NavDataMetadata(cacheKey, formatVersion, customizationVersion, buildSignature);
-        var flight   = new FlightNavData(metadata, volume, graph);
+        var flight = new FlightNavData(metadata, volume, graph)
+        {
+            Fingerprint = fingerprint
+        };
         var duration = Stopwatch.GetElapsedTime(startTimestamp);
         return new(flight, compressedTotal, rawTotal, duration);
+    }
+
+    private static void WriteFooter
+    (
+        BinaryWriter           writer,
+        FlightSceneFingerprint fingerprint
+    )
+    {
+        var footerOffset = writer.BaseStream.Position;
+        fingerprint.SceneHash.Write(writer);
+        writer.Write(fingerprint.L0CountX);
+        writer.Write(fingerprint.L0CountY);
+        writer.Write(fingerprint.L0CountZ);
+        writer.Write(fingerprint.ActiveRegions.Length);
+
+        if (fingerprint.ActiveRegions.Length > 0)
+        {
+            using var compressor = new Compressor(ZSTD_COMPRESSION_LEVEL);
+            var       rawBytes   = MemoryMarshal.AsBytes(fingerprint.ActiveRegions.AsSpan());
+            var       compressed = CompressChunk(compressor, rawBytes);
+            writer.Write(compressed.Length);
+            writer.Write(rawBytes.Length);
+            writer.BaseStream.Write(compressed, 0, compressed.Length);
+        }
+
+        writer.Write(footerOffset);
+        writer.Write(FOOTER_MAGIC);
+    }
+
+    private static FlightSceneFingerprint? TryReadFooter
+    (
+        Stream       stream,
+        BinaryReader reader
+    )
+    {
+        var length = stream.Length;
+
+        if (length < TRAILER_BYTES)
+            return null;
+
+        stream.Position = length - TRAILER_BYTES;
+        var footerOffset = reader.ReadInt64();
+        var footerMagic  = reader.ReadUInt32();
+
+        if (footerMagic != FOOTER_MAGIC ||
+            footerOffset <= 0 ||
+            footerOffset >= length - TRAILER_BYTES)
+            return null;
+
+        stream.Position = footerOffset;
+        var sceneHash    = GeometryHash128.Read(reader);
+        var l0CountX     = reader.ReadInt32();
+        var l0CountY     = reader.ReadInt32();
+        var l0CountZ     = reader.ReadInt32();
+        var activeCount  = reader.ReadInt32();
+
+        if (l0CountX <= 0 || l0CountY <= 0 || l0CountZ <= 0 || activeCount < 0)
+            return null;
+
+        FlightRegionHash[] activeRegions;
+
+        if (activeCount == 0)
+            activeRegions = [];
+        else
+        {
+            var compBytes = reader.ReadInt32();
+            var rawBytes  = reader.ReadInt32();
+
+            if (compBytes <= 0 ||
+                rawBytes != activeCount * Unsafe.SizeOf<FlightRegionHash>() ||
+                stream.Position + compBytes > length - TRAILER_BYTES)
+                return null;
+
+            using var decompressor = new Decompressor();
+            var       compPool     = ArrayPool<byte>.Shared.Rent(compBytes);
+            var       rawPool      = ArrayPool<byte>.Shared.Rent(rawBytes);
+
+            try
+            {
+                stream.ReadExactly(compPool.AsSpan(0, compBytes));
+                DecompressChunk(decompressor, compPool.AsSpan(0, compBytes), rawPool.AsSpan(0, rawBytes));
+                activeRegions = GC.AllocateUninitializedArray<FlightRegionHash>(activeCount);
+                rawPool.AsSpan(0, rawBytes).CopyTo(MemoryMarshal.AsBytes(activeRegions.AsSpan()));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rawPool);
+                ArrayPool<byte>.Shared.Return(compPool);
+            }
+        }
+
+        return new(sceneHash, l0CountX, l0CountY, l0CountZ, activeRegions);
     }
 
     private static void AddSliceSpecs

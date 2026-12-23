@@ -19,7 +19,7 @@ internal static class FlightVoxelizer
 
     private const float VERTICAL_PADDING = 4f;
 
-    private readonly record struct RegionJob
+    internal readonly record struct RegionJob
     (
         MeshPart     Part,
         MeshInstance Instance,
@@ -112,7 +112,7 @@ internal static class FlightVoxelizer
         public ulong[]? L2Bits { get; } = l2Bits;
     }
 
-    private readonly record struct GridSpec
+    internal readonly record struct GridSpec
     (
         Vector3 BoundsMin,
         float   LeafCellSize,
@@ -141,24 +141,69 @@ internal static class FlightVoxelizer
         CancellationToken       cancel,
         int                     maxDegreeOfParallelism = 0,
         SemaphoreSlim?          concurrencySlots       = null
+    ) =>
+        Build(scene, progress, cancel, maxDegreeOfParallelism, concurrencySlots, null, null, out _, out _, out _);
+
+    public static FlightVolume Build
+    (
+        BuildScene              scene,
+        IBuildProgressReporter? progress,
+        CancellationToken       cancel,
+        int                     maxDegreeOfParallelism,
+        SemaphoreSlim?          concurrencySlots,
+        FlightVolume?           baseVolume,
+        FlightSceneFingerprint? baseFingerprint,
+        out FlightSceneFingerprint fingerprint,
+        out int                 reusedRegions,
+        out int                 totalActiveRegions
     )
     {
         var spec    = CreateGridSpec();
         var l0Total = spec.L0CountX * spec.L0CountY * spec.L0CountZ;
         var buckets = BucketScene(scene, spec, l0Total);
+        fingerprint        = SceneGeometryHasher.ComputeFlightFingerprint(buckets, spec.L0CountX, spec.L0CountY, spec.L0CountZ);
+        var activeCount    = fingerprint.ActiveRegions.Length;
+        totalActiveRegions = activeCount;
 
-        var activeRegions = new List<int>();
+        var canReuse = baseVolume != null &&
+                       baseFingerprint != null &&
+                       baseVolume.L0CountX == spec.L0CountX &&
+                       baseVolume.L0CountY == spec.L0CountY &&
+                       baseVolume.L0CountZ == spec.L0CountZ &&
+                       baseFingerprint.L0CountX == spec.L0CountX &&
+                       baseFingerprint.L0CountY == spec.L0CountY &&
+                       baseFingerprint.L0CountZ == spec.L0CountZ;
 
-        for (var i = 0; i < l0Total; ++i)
-            if (buckets[i] is { Count: > 0 })
-                activeRegions.Add(i);
+        Dictionary<int, GeometryHash128>? baseHashMap = null;
 
-        activeRegions.Sort((lhs, rhs) => buckets[rhs]!.Count.CompareTo(buckets[lhs]!.Count));
+        if (canReuse)
+        {
+            baseHashMap = new(baseFingerprint!.ActiveRegions.Length);
 
-        var results   = new RegionBuildResult?[activeRegions.Count];
-        var completed = 0;
+            foreach (var r in baseFingerprint.ActiveRegions)
+                baseHashMap[r.L0Index] = r.Hash;
+        }
 
-        if (activeRegions.Count > 0)
+        var reusedList   = new List<int>();
+        var dirtyRegions = new List<int>(activeCount);
+
+        foreach (var r in fingerprint.ActiveRegions)
+        {
+            if (baseHashMap != null &&
+                baseHashMap.TryGetValue(r.L0Index, out var baseHash) &&
+                baseHash == r.Hash)
+                reusedList.Add(r.L0Index);
+            else
+                dirtyRegions.Add(r.L0Index);
+        }
+
+        reusedRegions = reusedList.Count;
+        dirtyRegions.Sort((lhs, rhs) => buckets[rhs]!.Count.CompareTo(buckets[lhs]!.Count));
+
+        var results   = new RegionBuildResult?[dirtyRegions.Count];
+        var completed = reusedRegions;
+
+        if (dirtyRegions.Count > 0)
         {
             var nextRegion = -1;
             var maxParallelism = maxDegreeOfParallelism > 0 ?
@@ -173,7 +218,7 @@ internal static class FlightVoxelizer
             Parallel.For
             (
                 0,
-                Math.Min(activeRegions.Count, maxParallelism),
+                Math.Min(dirtyRegions.Count, maxParallelism),
                 parallelOptions,
                 (_, state) =>
                 {
@@ -181,7 +226,7 @@ internal static class FlightVoxelizer
 
                     try
                     {
-                        if (Volatile.Read(ref nextRegion) >= activeRegions.Count - 1)
+                        if (Volatile.Read(ref nextRegion) >= dirtyRegions.Count - 1)
                             return;
 
                         var bricks     = new ulong[FlightVolume.BLOCK_CELL_COUNT * FlightVolume.LEAF_WORDS_PER_BRICK];
@@ -191,16 +236,16 @@ internal static class FlightVoxelizer
                         {
                             var index = Interlocked.Increment(ref nextRegion);
 
-                            if (index >= activeRegions.Count)
+                            if (index >= dirtyRegions.Count)
                                 break;
 
                             cancel.ThrowIfCancellationRequested();
-                            var l0Index = activeRegions[index];
+                            var l0Index = dirtyRegions[index];
                             DecodeL0Index(l0Index, spec.L0CountX, spec.L0CountZ, out var l0X, out var l0Y, out var l0Z);
                             results[index] = BuildRegion(l0X, l0Y, l0Z, buckets[l0Index]!, spec, bricks, ref worldVerts);
 
                             var done = Interlocked.Increment(ref completed);
-                            progress?.Report(done / (double)activeRegions.Count * 0.75d);
+                            progress?.Report(done / (double)activeCount * 0.75d);
                         }
                     }
                     finally
@@ -213,18 +258,39 @@ internal static class FlightVoxelizer
         else
             progress?.Report(0.75d);
 
-        var l0Cells     = new int[l0Total];
-        var l1BlockList = new List<int[]>();
-        var l2WordCount = 0;
+        var l0Cells      = new int[l0Total];
+        var l1BlockCount = 0;
+        var l2WordCount  = 0;
 
-        for (var i = 0; i < activeRegions.Count; ++i)
+        if (canReuse)
+        {
+            foreach (var l0Index in reusedList)
+            {
+                var baseL0 = baseVolume!.L0Cells[l0Index];
+
+                if (baseL0 <= 0)
+                {
+                    l0Cells[l0Index] = baseL0;
+                    continue;
+                }
+
+                l0Cells[l0Index] = ++l1BlockCount;
+                var srcL1Base = (baseL0 - 1) * FlightVolume.BLOCK_CELL_COUNT;
+
+                for (var local = 0; local < FlightVolume.BLOCK_CELL_COUNT; ++local)
+                    if (baseVolume.L1Cells[srcL1Base + local] > 0)
+                        l2WordCount += FlightVolume.LEAF_WORDS_PER_BRICK;
+            }
+        }
+
+        for (var i = 0; i < dirtyRegions.Count; ++i)
         {
             var region = results[i];
 
             if (region == null)
                 continue;
 
-            var l0Index = activeRegions[i];
+            var l0Index = dirtyRegions[i];
 
             if (region.L1Cells == null)
             {
@@ -232,26 +298,53 @@ internal static class FlightVoxelizer
                 continue;
             }
 
-            var l1BlockIndex = l1BlockList.Count;
-            l0Cells[l0Index] = l1BlockIndex + 1;
-            l1BlockList.Add(region.L1Cells);
+            l0Cells[l0Index] = ++l1BlockCount;
 
             if (region.L2Bits != null)
                 l2WordCount += region.L2Bits.Length;
         }
 
-        var l1Cells      = new int[l1BlockList.Count * FlightVolume.BLOCK_CELL_COUNT];
+        var l1Cells      = new int[l1BlockCount * FlightVolume.BLOCK_CELL_COUNT];
         var l2Bits       = new ulong[l2WordCount];
         var l2BrickCount = 0;
 
-        for (var i = 0; i < activeRegions.Count; ++i)
+        if (canReuse)
+        {
+            foreach (var l0Index in reusedList)
+            {
+                var baseL0 = baseVolume!.L0Cells[l0Index];
+
+                if (baseL0 <= 0)
+                    continue;
+
+                var dstL1Base = (l0Cells[l0Index] - 1) * FlightVolume.BLOCK_CELL_COUNT;
+                var srcL1Base = (baseL0 - 1)           * FlightVolume.BLOCK_CELL_COUNT;
+
+                for (var local = 0; local < FlightVolume.BLOCK_CELL_COUNT; ++local)
+                {
+                    var val = baseVolume.L1Cells[srcL1Base + local];
+
+                    if (val > 0)
+                    {
+                        var srcWordOffset = (val - 1)    * FlightVolume.LEAF_WORDS_PER_BRICK;
+                        var dstWordOffset = l2BrickCount * FlightVolume.LEAF_WORDS_PER_BRICK;
+                        Array.Copy(baseVolume.L2Bits, srcWordOffset, l2Bits, dstWordOffset, FlightVolume.LEAF_WORDS_PER_BRICK);
+                        l1Cells[dstL1Base + local] = ++l2BrickCount;
+                    }
+                    else
+                        l1Cells[dstL1Base + local] = val;
+                }
+            }
+        }
+
+        for (var i = 0; i < dirtyRegions.Count; ++i)
         {
             var region = results[i];
 
             if (region?.L1Cells == null)
                 continue;
 
-            var l0Index      = activeRegions[i];
+            var l0Index      = dirtyRegions[i];
             var l1BlockIndex = l0Cells[l0Index] - 1;
             var l1Base       = l1BlockIndex * FlightVolume.BLOCK_CELL_COUNT;
             var srcL1        = region.L1Cells;
@@ -285,7 +378,7 @@ internal static class FlightVoxelizer
         );
     }
 
-    private static GridSpec CreateGridSpec()
+    internal static GridSpec CreateGridSpec()
     {
         const float EXTENT_Y      = WorldBounds.EXTENT + (2f * VERTICAL_PADDING);
         const float REGION_SIZE_X = LEAF_CELL_SIZE   * FlightVolume.REGION_VOXEL_DIM;
@@ -320,7 +413,7 @@ internal static class FlightVoxelizer
         );
     }
 
-    private static List<RegionJob>?[] BucketScene
+    internal static List<RegionJob>?[] BucketScene
     (
         BuildScene scene,
         GridSpec   spec,

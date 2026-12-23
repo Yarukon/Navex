@@ -1,3 +1,4 @@
+using Navex.Core.Build;
 using Navex.Core.Data.Flight;
 
 namespace Navex.Core.Data;
@@ -14,4 +15,6 @@ public sealed class FlightNavData
     public FlightVolume Volume { get; } = volume;
 
     public FlightGraph Graph { get; } = graph;
+
+    public FlightSceneFingerprint? Fingerprint { get; init; }
 }

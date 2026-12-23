@@ -48,6 +48,39 @@ public sealed class NavDataStore
     ) =>
         Publish(new NavData(sceneKey, ground, null, links));
 
+    public bool PublishReusedInPlace
+    (
+        string         sceneKey,
+        GroundNavData  ground,
+        FlightNavData? flight,
+        LogicalLinkSet links
+    )
+    {
+        NavData updated;
+        bool    sameRefs;
+        long    epoch = 0;
+
+        lock (transitionLock)
+        {
+            var previous = current;
+            sameRefs = previous != null &&
+                       ReferenceEquals(previous.Ground, ground) &&
+                       ReferenceEquals(previous.Flight, flight);
+
+            updated = new(sceneKey, ground, flight, links);
+            Interlocked.Exchange(ref current, updated);
+
+            if (!sameRefs)
+                epoch = Interlocked.Increment(ref sessionEpoch);
+        }
+
+        if (!sameRefs)
+            SessionInvalidated?.Invoke(epoch);
+
+        Changed?.Invoke(updated);
+        return sameRefs;
+    }
+
     public bool TryAttachFlight
     (
         string        sceneKey,

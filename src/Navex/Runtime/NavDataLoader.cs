@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Dalamud.Plugin.Services;
+using Navex.Core.Build;
 using Navex.Core.Build.Abstractions;
 using Navex.Core.Build.Ground.Enums;
 using Navex.Core.Data;
@@ -87,15 +88,31 @@ public sealed class NavDataLoader
         }
 
         ActiveLayoutKey = currentKey;
-        Reload(true);
+        var preserve    = currentKey.Length > 0 && dataStore.Current != null;
+        Reload(true, preserve);
     }
 
     public bool Reload
     (
         bool allowCache
+    ) =>
+        Reload(allowCache, false);
+
+    public bool Reload
+    (
+        bool allowCache,
+        bool preserveCurrentWhileProbing
     )
     {
-        CancelAndClear();
+        NavData? previousNavData = null;
+
+        if (preserveCurrentWhileProbing && ActiveLayoutKey.Length > 0)
+        {
+            CancelPendingLoad();
+            previousNavData = dataStore.Current;
+        }
+        else
+            CancelAndClear();
 
         if (ActiveLayoutKey.Length == 0)
             return false;
@@ -107,17 +124,18 @@ public sealed class NavDataLoader
             loadCancelSource = cts;
         }
 
-        _ = Task.Run(() => RunTwoStageLoadAsync(allowCache, cts.Token), cts.Token);
+        _ = Task.Run(() => RunTwoStageLoadAsync(allowCache, previousNavData, cts.Token), cts.Token);
         return true;
     }
 
     private async Task RunTwoStageLoadAsync
     (
         bool              allowCache,
+        NavData?          previousNavData,
         CancellationToken cancel
     )
     {
-        Volatile.Write(ref groundProgress, 0f);
+        Volatile.Write(ref groundProgress, previousNavData != null ? -1f : 0f);
         Volatile.Write(ref flightProgress, -1f);
 
         try
@@ -146,11 +164,6 @@ public sealed class NavDataLoader
             var groundFile      = cacheStore.GetGroundCacheFile(cacheKey);
             var flightSupported = customization.IsFlyingSupported(scene);
 
-            var cacheProbeStart = Stopwatch.GetTimestamp();
-            var groundResult = allowCache ?
-                                   cacheStore.TryReadGround(groundFile, groundOptions.CustomizationVersion, groundSig, cancel) :
-                                   null;
-
             var flightOptions = flightSupported ?
                                     new FlightBuildOptions
                                     {
@@ -163,23 +176,150 @@ public sealed class NavDataLoader
             var flightFile = flightSupported ?
                                  cacheStore.GetFlightCacheFile(cacheKey) :
                                  null;
+
+            var prevGroundMatches = previousNavData?.Ground != null &&
+                                    previousNavData.Ground.Metadata.CustomizationVersion == groundOptions.CustomizationVersion &&
+                                    string.Equals(previousNavData.Ground.Metadata.BuildSignature, groundSig, StringComparison.Ordinal);
+
+            var prevFlightMatches = flightSupported &&
+                                    previousNavData?.Flight != null &&
+                                    previousNavData.Flight.Metadata.CustomizationVersion == flightOptions!.CustomizationVersion &&
+                                    string.Equals(previousNavData.Flight.Metadata.BuildSignature, flightSig, StringComparison.Ordinal);
+
+            // 第 1a 层：CacheKey 与构建签名完全一致，直接原地复用内存数据
+            if (allowCache &&
+                previousNavData != null &&
+                string.Equals(previousNavData.SceneKey, cacheKey, StringComparison.Ordinal) &&
+                prevGroundMatches &&
+                (!flightSupported || prevFlightMatches))
+            {
+                Volatile.Write(ref isFlightSupported, flightSupported);
+                dataStore.TryUpdateLinks(cacheKey, links);
+                log.Debug($"[NavDataLoader] 场景键未变化，原地复用内存导航数据: {cacheKey}");
+                return;
+            }
+
+            var cacheProbeStart = Stopwatch.GetTimestamp();
+            var groundResult = allowCache ?
+                                   cacheStore.TryReadGround(groundFile, groundOptions.CustomizationVersion, groundSig, cancel) :
+                                   null;
+
             var flightResult = flightSupported &&
                                allowCache ?
                                    cacheStore.TryReadFlight(flightFile!, flightOptions!.CustomizationVersion, flightSig!, cancel) :
                                    null;
             var cacheProbeMs = Stopwatch.GetElapsedTime(cacheProbeStart).TotalMilliseconds;
 
-            if (flightSupported      &&
-                groundResult == null &&
-                flightResult == null)
+            SceneExtractor? extractedScene  = null;
+            var             extractMs       = 0d;
+            GroundNavData?  reusedGroundMem = null;
+            FlightNavData?  reusedFlightMem = null;
+            string?         baseGroundPath  = null;
+            string?         baseFlightPath  = null;
+
+            var needGround = groundResult == null;
+            var needFlight = flightSupported && flightResult == null;
+
+            if (needGround || needFlight)
             {
-                var extractStart   = Stopwatch.GetTimestamp();
-                var extractedScene = ExtractBuildScene(scene, customization, cancel);
-                var extractMs      = Stopwatch.GetElapsedTime(extractStart).TotalMilliseconds;
+                Volatile.Write(ref groundProgress, needGround ? 0f : -1f);
+                var extractStart = Stopwatch.GetTimestamp();
+                extractedScene = ExtractBuildScene(scene, customization, cancel);
+                extractMs      = Stopwatch.GetElapsedTime(extractStart).TotalMilliseconds;
+
+                GroundSceneFingerprint? groundFp = allowCache && needGround ? SceneGeometryHasher.ComputeGroundFingerprint(extractedScene) : null;
+                FlightSceneFingerprint? flightFp = allowCache && needFlight ? SceneGeometryHasher.ComputeFlightFingerprint(extractedScene) : null;
+
+                // 第 1b 层：内存几何指纹一致，原地复用并尝试为新键建立别名
+                if (allowCache && needGround && prevGroundMatches &&
+                    previousNavData!.Ground!.Fingerprint != null &&
+                    previousNavData.Ground.Fingerprint.SceneHash == groundFp!.SceneHash)
+                {
+                    reusedGroundMem = previousNavData.Ground;
+                    needGround      = false;
+                    var prevTarget  = cacheStore.GetGroundCacheFile(reusedGroundMem.Metadata.CacheKey);
+                    cacheStore.WriteGroundAlias(groundFile, prevTarget, groundOptions.CustomizationVersion, groundSig);
+                    log.Information($"[NavDataLoader] 地面指纹与内存一致，原地复用: {cacheKey}");
+                }
+
+                if (allowCache && needFlight && prevFlightMatches &&
+                    previousNavData!.Flight!.Fingerprint != null &&
+                    previousNavData.Flight.Fingerprint.SceneHash == flightFp!.SceneHash)
+                {
+                    reusedFlightMem = previousNavData.Flight;
+                    needFlight      = false;
+                    var prevTarget  = cacheStore.GetFlightCacheFile(reusedFlightMem.Metadata.CacheKey);
+                    cacheStore.WriteFlightAlias(flightFile!, prevTarget, flightOptions!.CustomizationVersion, flightSig!);
+                    log.Information($"[NavDataLoader] 飞行指纹与内存一致，原地复用: {cacheKey}");
+                }
+
+                if (reusedGroundMem != null &&
+                    (!flightSupported || reusedFlightMem != null))
+                {
+                    Volatile.Write(ref isFlightSupported, flightSupported);
+                    dataStore.PublishReusedInPlace(cacheKey, reusedGroundMem, flightSupported ? reusedFlightMem : null, links);
+                    return;
+                }
+
+                // 第 2 层（兄弟精确命中建别名）与第 3 层（增量构建底板）
+                if (allowCache && needGround)
+                {
+                    var groundSibling = cacheStore.FindBestGroundSibling(cacheKey, groundFp!, groundOptions.CustomizationVersion, groundSig);
+
+                    if (groundSibling is { IsExactMatch: true })
+                    {
+                        cacheStore.WriteGroundAlias(groundFile, groundSibling.ConcreteFile, groundOptions.CustomizationVersion, groundSig);
+                        groundResult = cacheStore.TryReadGround(groundFile, groundOptions.CustomizationVersion, groundSig, cancel);
+
+                        if (groundResult != null)
+                        {
+                            needGround = false;
+                            log.Information($"[NavDataLoader] 地面指纹命中兄弟缓存，建立别名复用: {cacheKey} -> {groundSibling.ConcreteFile.Name}");
+                        }
+                    }
+                    else if (groundSibling != null)
+                        baseGroundPath = groundSibling.ConcreteFile.FullName;
+                }
+
+                if (allowCache && needFlight)
+                {
+                    var flightSibling = cacheStore.FindBestFlightSibling(cacheKey, flightFp!, flightOptions!.CustomizationVersion, flightSig!);
+
+                    if (flightSibling is { IsExactMatch: true })
+                    {
+                        cacheStore.WriteFlightAlias(flightFile!, flightSibling.ConcreteFile, flightOptions!.CustomizationVersion, flightSig!);
+                        flightResult = cacheStore.TryReadFlight(flightFile!, flightOptions!.CustomizationVersion, flightSig!, cancel);
+
+                        if (flightResult != null)
+                        {
+                            needFlight = false;
+                            log.Information($"[NavDataLoader] 飞行指纹命中兄弟缓存，建立别名复用: {cacheKey} -> {flightSibling.ConcreteFile.Name}");
+                        }
+                    }
+                    else if (flightSibling != null)
+                        baseFlightPath = flightSibling.ConcreteFile.FullName;
+                }
+            }
+
+            // 确认无法全量原地复用，清理旧的运行态（若地面已就绪且复用同一引用则保留）
+            var resolvedGround = groundResult?.Data ?? reusedGroundMem;
+            var resolvedFlight = flightResult?.Data ?? reusedFlightMem;
+
+            if (previousNavData != null)
+            {
+                if (resolvedGround == null || !ReferenceEquals(resolvedGround, previousNavData.Ground))
+                    ClearStaleRuntimeState();
+            }
+
+            if (flightSupported &&
+                resolvedGround == null &&
+                resolvedFlight == null)
+            {
+                Volatile.Write(ref groundProgress, 0f);
                 var builtFlightFile = await workerClient.BuildAllAsync
                                       (
                                           cacheKey,
-                                          extractedScene,
+                                          extractedScene!,
                                           groundOptions,
                                           flightOptions!,
                                           p => Volatile.Write(ref groundProgress, (float)p),
@@ -199,7 +339,9 @@ public sealed class NavDataLoader
                                               log.Information($"[NavDataLoader] 地面构建就绪: {cacheKey} | Wall={wallMs:F0}ms (Capture={captureMs:F0}, CacheProbe={cacheProbeMs:F0}, Extract={extractMs:F0}, ReadBuilt={readBuiltMs:F0})");
                                           },
                                           p => Volatile.Write(ref flightProgress, (float)p),
-                                          cancel
+                                          cancel,
+                                          baseGroundPath,
+                                          baseFlightPath
                                       );
 
                 cacheStore.MoveToCache(builtFlightFile, flightFile!);
@@ -215,39 +357,43 @@ public sealed class NavDataLoader
                 return;
             }
 
-            var groundBuilt     = groundResult == null;
-            var groundExtractMs = 0d;
-            var groundReadMs    = 0d;
+            var groundBuilt  = resolvedGround == null;
+            var groundReadMs = 0d;
 
-            if (groundResult == null)
+            if (resolvedGround == null)
             {
-                var extractStart   = Stopwatch.GetTimestamp();
-                var extractedScene = ExtractBuildScene(scene, customization, cancel);
-                groundExtractMs    = Stopwatch.GetElapsedTime(extractStart).TotalMilliseconds;
+                Volatile.Write(ref groundProgress, 0f);
                 var builtFile = await workerClient.BuildGroundAsync
                                 (
                                     cacheKey,
-                                    extractedScene,
+                                    extractedScene!,
                                     groundOptions,
                                     p => Volatile.Write(ref groundProgress, (float)p),
-                                    cancel
+                                    cancel,
+                                    baseGroundPath
                                 );
                 cacheStore.MoveToCache(builtFile, groundFile);
                 var readStart = Stopwatch.GetTimestamp();
                 groundResult = cacheStore.TryReadGround(groundFile, groundOptions.CustomizationVersion, groundSig, cancel) ??
                                throw new InvalidOperationException("地面缓存写入后读取失败");
-                groundReadMs = Stopwatch.GetElapsedTime(readStart).TotalMilliseconds;
+                resolvedGround = groundResult.Data;
+                groundReadMs   = Stopwatch.GetElapsedTime(readStart).TotalMilliseconds;
             }
 
             cancel.ThrowIfCancellationRequested();
             Volatile.Write(ref isFlightSupported, flightSupported);
-            dataStore.PublishGround(cacheKey, groundResult.Data, links);
+
+            if (ReferenceEquals(resolvedGround, previousNavData?.Ground))
+                dataStore.PublishReusedInPlace(cacheKey, resolvedGround, flightSupported ? resolvedFlight : null, links);
+            else
+                dataStore.PublishGround(cacheKey, resolvedGround, links);
+
             Volatile.Write(ref groundProgress, -1f);
 
             if (groundBuilt)
             {
                 var groundWallMs = Stopwatch.GetElapsedTime(loadStartTicks).TotalMilliseconds;
-                log.Information($"[NavDataLoader] 地面构建就绪: {cacheKey} | Wall={groundWallMs:F0}ms (Capture={captureMs:F0}, CacheProbe={cacheProbeMs:F0}, Extract={groundExtractMs:F0}, ReadBuilt={groundReadMs:F0})");
+                log.Information($"[NavDataLoader] 地面构建就绪: {cacheKey} | Wall={groundWallMs:F0}ms (Capture={captureMs:F0}, CacheProbe={cacheProbeMs:F0}, Extract={extractMs:F0}, ReadBuilt={groundReadMs:F0})");
             }
             else
                 log.Debug($"[NavDataLoader] 地面导航已就绪: {cacheKey}");
@@ -258,30 +404,34 @@ public sealed class NavDataLoader
                 return;
             }
 
+            if (resolvedFlight != null && ReferenceEquals(resolvedGround, previousNavData?.Ground))
+                return;
+
             Volatile.Write(ref flightProgress, 0f);
-            var flightBuilt  = flightResult == null;
+            var flightBuilt  = resolvedFlight == null;
             var flightReadMs = 0d;
 
-            if (flightResult == null)
+            if (resolvedFlight == null)
             {
-                var extractedScene = ExtractBuildScene(scene, customization, cancel);
                 var builtFile = await workerClient.BuildFlightAsync
                                 (
                                     cacheKey,
-                                    extractedScene,
+                                    extractedScene!,
                                     flightOptions!,
                                     p => Volatile.Write(ref flightProgress, (float)p),
-                                    cancel
+                                    cancel,
+                                    baseFlightPath
                                 );
                 cacheStore.MoveToCache(builtFile, flightFile!);
                 var readStart = Stopwatch.GetTimestamp();
                 flightResult = cacheStore.TryReadFlight(flightFile!, flightOptions!.CustomizationVersion, flightSig!, cancel) ??
                                throw new InvalidOperationException("飞行缓存写入后读取失败");
-                flightReadMs = Stopwatch.GetElapsedTime(readStart).TotalMilliseconds;
+                resolvedFlight = flightResult.Data;
+                flightReadMs   = Stopwatch.GetElapsedTime(readStart).TotalMilliseconds;
             }
 
             cancel.ThrowIfCancellationRequested();
-            dataStore.TryAttachFlight(cacheKey, flightResult.Data);
+            dataStore.TryAttachFlight(cacheKey, resolvedFlight);
 
             if (flightBuilt)
             {
@@ -376,7 +526,7 @@ public sealed class NavDataLoader
         return new(links);
     }
 
-    private void CancelAndClear()
+    private void CancelPendingLoad()
     {
         CancellationTokenSource? previous;
 
@@ -388,10 +538,20 @@ public sealed class NavDataLoader
 
         previous?.Cancel();
         previous?.Dispose();
+    }
+
+    private void ClearStaleRuntimeState()
+    {
         navigationService.CancelAll();
         dataStore.Clear();
         Volatile.Write(ref isFlightSupported, false);
-        Volatile.Write(ref groundProgress,    -1f);
-        Volatile.Write(ref flightProgress,    -1f);
+    }
+
+    private void CancelAndClear()
+    {
+        CancelPendingLoad();
+        ClearStaleRuntimeState();
+        Volatile.Write(ref groundProgress, -1f);
+        Volatile.Write(ref flightProgress, -1f);
     }
 }

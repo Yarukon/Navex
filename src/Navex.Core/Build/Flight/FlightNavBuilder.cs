@@ -3,6 +3,7 @@ using System.Globalization;
 using Navex.Core.Build.Abstractions;
 using Navex.Core.Codec;
 using Navex.Core.Data;
+using Navex.Core.Data.Flight;
 
 namespace Navex.Core.Build.Flight;
 
@@ -13,15 +14,22 @@ public sealed record FlightBuildProfile
     double GraphMs,
     double GraphMixedMs,
     double GraphPortalsMs,
-    double GraphFinalizeMs
+    double GraphFinalizeMs,
+    int    ReusedRegions      = 0,
+    int    TotalActiveRegions = 0
 )
 {
-    public string FormatSummary() =>
-        string.Create
+    public string FormatSummary()
+    {
+        var reusePart = TotalActiveRegions > 0 && ReusedRegions > 0 ?
+                            $" Reused={ReusedRegions}/{TotalActiveRegions}" :
+                            string.Empty;
+        return string.Create
         (
             CultureInfo.InvariantCulture,
-            $"Wall={WallMs:F0}ms (Voxelize={VoxelizeMs:F0}, Graph={GraphMs:F0} [Mixed={GraphMixedMs:F0}, Portals={GraphPortalsMs:F0}, Final={GraphFinalizeMs:F0}])"
+            $"Wall={WallMs:F0}ms (Voxelize={VoxelizeMs:F0}{reusePart}, Graph={GraphMs:F0} [Mixed={GraphMixedMs:F0}, Portals={GraphPortalsMs:F0}, Final={GraphFinalizeMs:F0}])"
         );
+    }
 }
 
 public sealed class FlightNavBuilder : IFlightBuilder
@@ -39,6 +47,18 @@ public sealed class FlightNavBuilder : IFlightBuilder
         FlightBuildOptions      options,
         IBuildProgressReporter? progress = null,
         CancellationToken       cancel   = default
+    ) =>
+        Build(cacheKey, scene, options, null, null, progress, cancel);
+
+    public FlightNavData Build
+    (
+        string                  cacheKey,
+        BuildScene              scene,
+        FlightBuildOptions      options,
+        FlightVolume?           baseVolume,
+        FlightSceneFingerprint? baseFingerprint,
+        IBuildProgressReporter? progress = null,
+        CancellationToken       cancel   = default
     )
     {
         ArgumentNullException.ThrowIfNull(scene);
@@ -46,7 +66,19 @@ public sealed class FlightNavBuilder : IFlightBuilder
 
         var startTicks = Stopwatch.GetTimestamp();
         progress?.Report(0d);
-        var volume     = FlightVoxelizer.Build(scene, progress, cancel, MaxDegreeOfParallelism, ConcurrencySlots);
+        var volume = FlightVoxelizer.Build
+        (
+            scene,
+            progress,
+            cancel,
+            MaxDegreeOfParallelism,
+            ConcurrencySlots,
+            baseVolume,
+            baseFingerprint,
+            out var fingerprint,
+            out var reusedRegions,
+            out var totalActiveRegions
+        );
         var voxelizeMs = Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
 
         var graphStart = Stopwatch.GetTimestamp();
@@ -54,7 +86,7 @@ public sealed class FlightNavBuilder : IFlightBuilder
         var graphMs    = Stopwatch.GetElapsedTime(graphStart).TotalMilliseconds;
         var wallMs     = Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds;
 
-        LastBuildProfile = new(wallMs, voxelizeMs, graphMs, graphTimings.MixedMs, graphTimings.PortalsMs, graphTimings.FinalizeMs);
+        LastBuildProfile = new(wallMs, voxelizeMs, graphMs, graphTimings.MixedMs, graphTimings.PortalsMs, graphTimings.FinalizeMs, reusedRegions, totalActiveRegions);
 
         var metadata = new NavDataMetadata
         (
@@ -64,6 +96,9 @@ public sealed class FlightNavBuilder : IFlightBuilder
             FlightBuildOptions.ComputeBuildSignature()
         );
 
-        return new(metadata, volume, graph);
+        return new(metadata, volume, graph)
+        {
+            Fingerprint = fingerprint
+        };
     }
 }

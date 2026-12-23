@@ -10,5 +10,7 @@ public sealed record WorkerBuildManifest
     string?             GroundOutputPath,
     string?             FlightOutputPath,
     GroundBuildOptions? GroundOptions,
-    FlightBuildOptions? FlightOptions
+    FlightBuildOptions? FlightOptions,
+    string?             BaseGroundPath = null,
+    string?             BaseFlightPath = null
 );

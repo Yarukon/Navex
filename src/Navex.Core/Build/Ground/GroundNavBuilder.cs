@@ -14,6 +14,7 @@ using Navex.Core.Codec;
 using Navex.Core.Data;
 using Navex.Core.Extensions;
 using Navex.Core.World;
+using ZstdSharp;
 
 namespace Navex.Core.Build.Ground;
 
@@ -38,15 +39,21 @@ public sealed record GroundBuildProfile
     double DropDownCpuMs,
     double UpwardJumpCpuMs,
     double DetourCpuMs,
-    string SlowestTilesSummary
+    string SlowestTilesSummary,
+    int    ReusedTiles = 0
 )
 {
-    public string FormatSummary() =>
-        string.Create
+    public string FormatSummary()
+    {
+        var reusePart = ReusedTiles > 0 ?
+                            $" Reused={ReusedTiles}/{NonEmptyTiles}" :
+                            string.Empty;
+        return string.Create
         (
             CultureInfo.InvariantCulture,
-            $"Wall={WallMs:F0}ms (Bucket={BucketMs:F0}, AddTile={AddTileMs:F0}, Dive={DiveLayerMs:F0}) | Tiles={NonEmptyTiles} Jobs={TotalJobs} Polys={TotalPolys} Links=D{TotalDropDownLinks}/U{TotalUpwardJumpLinks} | TileCPU(ms): Rast={RasterizeCpuMs:F0}, Filt={FilterCpuMs:F0}, Comp={CompactCpuMs:F0}, Reg={RegionsCpuMs:F0}, Mesh={MeshCpuMs:F0}, Drop={DropDownCpuMs:F0}, Up={UpwardJumpCpuMs:F0}, Detour={DetourCpuMs:F0} | SlowTiles=[{SlowestTilesSummary}]"
+            $"Wall={WallMs:F0}ms (Bucket={BucketMs:F0}, AddTile={AddTileMs:F0}, Dive={DiveLayerMs:F0}) | Tiles={NonEmptyTiles}{reusePart} Jobs={TotalJobs} Polys={TotalPolys} Links=D{TotalDropDownLinks}/U{TotalUpwardJumpLinks} | TileCPU(ms): Rast={RasterizeCpuMs:F0}, Filt={FilterCpuMs:F0}, Comp={CompactCpuMs:F0}, Reg={RegionsCpuMs:F0}, Mesh={MeshCpuMs:F0}, Drop={DropDownCpuMs:F0}, Up={UpwardJumpCpuMs:F0}, Detour={DetourCpuMs:F0} | SlowTiles=[{SlowestTilesSummary}]"
         );
+    }
 }
 
 public sealed class GroundNavBuilder : IGroundBuilder
@@ -149,7 +156,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
         int EndZ
     );
 
-    private readonly record struct TileGridSpec
+    internal readonly record struct TileGridSpec
     (
         int   TilesPerAxis,
         float TileWorldSize,
@@ -201,6 +208,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
         var bucketStartTicks = Stopwatch.GetTimestamp();
         var tileJobs         = BucketScene(scene, spec);
         var nonEmptyTiles    = CollectNonEmptyTiles(tileJobs);
+        var fingerprint      = SceneGeometryHasher.ComputeGroundFingerprint(scene, tileJobs, spec.TilesPerAxis);
         var bucketMs         = Stopwatch.GetElapsedTime(bucketStartTicks).TotalMilliseconds;
         var totalTiles       = nonEmptyTiles.Count;
         var builtResults     = new TileBuildResult?[totalTiles];
@@ -342,10 +350,322 @@ public sealed class GroundNavBuilder : IGroundBuilder
             options.ComputeBuildSignature()
         );
 
-        return new(metadata, navMesh, totalDropDown, totalUpwardJump, diveLayer);
+        return new(metadata, navMesh, totalDropDown, totalUpwardJump, diveLayer)
+        {
+            Fingerprint = fingerprint
+        };
     }
 
-    private static TileGridSpec CreateGridSpec()
+    public void BuildIncrementalToFile
+    (
+        string                  cacheKey,
+        BuildScene              scene,
+        GroundBuildOptions      options,
+        string                  outputPath,
+        string?                 baseGroundPath = null,
+        IBuildProgressReporter? progress       = null,
+        CancellationToken       cancel         = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(scene);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+
+        var buildStartTicks = Stopwatch.GetTimestamp();
+        var spec            = CreateGridSpec();
+        var meshParams = new DtNavMeshParams
+        {
+            orig       = WorldBounds.MinVector.ToRecast(),
+            tileWidth  = spec.TileWorldSize,
+            tileHeight = spec.TileWorldSize,
+            maxTiles   = spec.TilesPerAxis * spec.TilesPerAxis,
+            maxPolys   = 1 << DT_POLY_BITS
+        };
+        var buildSignature = options.ComputeBuildSignature();
+
+        var bucketStartTicks = Stopwatch.GetTimestamp();
+        var tileJobs         = BucketScene(scene, spec);
+        var nonEmptyTiles    = CollectNonEmptyTiles(tileJobs);
+        var fingerprint      = SceneGeometryHasher.ComputeGroundFingerprint(scene, tileJobs, spec.TilesPerAxis);
+        var bucketMs         = Stopwatch.GetElapsedTime(bucketStartTicks).TotalMilliseconds;
+
+        var totalTiles = nonEmptyTiles.Count;
+
+        GroundReuseSource?                    reuseSource = null;
+        Dictionary<int, GroundReuseTileEntry>? reuseMap   = null;
+        var                                   reusedChunks = new List<GroundCompressedTileChunk>();
+        byte[]?                               rawDiveBytes = null;
+
+        if (!string.IsNullOrWhiteSpace(baseGroundPath) && File.Exists(baseGroundPath))
+        {
+            try
+            {
+                using var baseStream = new FileStream(baseGroundPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan);
+                var       candidate  = GroundNavCodec.TryReadReuseSource(baseStream, options.CustomizationVersion, buildSignature);
+
+                if (candidate != null &&
+                    candidate.Fingerprint.TilesPerAxis == spec.TilesPerAxis &&
+                    candidate.MaxVertsPerPoly == POLY_MAX_VERTS)
+                {
+                    reuseSource = candidate;
+                    reuseMap    = new(candidate.Tiles.Length);
+
+                    foreach (var entry in candidate.Tiles)
+                        reuseMap[(entry.TileZ * spec.TilesPerAxis) + entry.TileX] = entry;
+
+                    var tilesToCopy = new List<GroundReuseTileEntry>();
+
+                    foreach (var tileIndex in nonEmptyTiles)
+                    {
+                        var hash = fingerprint.TileHashes[tileIndex];
+
+                        if (!hash.IsZero &&
+                            candidate.Fingerprint.TileHashes[tileIndex] == hash &&
+                            reuseMap.TryGetValue(tileIndex, out var entry))
+                            tilesToCopy.Add(entry);
+                    }
+
+                    tilesToCopy.Sort((a, b) => a.Offset.CompareTo(b.Offset));
+
+                    foreach (var entry in tilesToCopy)
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        var buf = GC.AllocateUninitializedArray<byte>(entry.CompressedBytes);
+                        baseStream.Position = entry.Offset;
+                        baseStream.ReadExactly(buf.AsSpan());
+                        reusedChunks.Add(new(entry.TileX, entry.TileZ, buf, entry.CompressedBytes, entry.UncompressedBytes, entry.DropDownLinks, entry.UpwardJumpLinks));
+                    }
+
+                    if (candidate.Fingerprint.DiveHash == fingerprint.DiveHash &&
+                        candidate.DiveLayerLength > 0)
+                    {
+                        rawDiveBytes        = GC.AllocateUninitializedArray<byte>(candidate.DiveLayerLength);
+                        baseStream.Position = candidate.DiveLayerOffset;
+                        baseStream.ReadExactly(rawDiveBytes.AsSpan());
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                reuseSource = null;
+                reuseMap    = null;
+                reusedChunks.Clear();
+                rawDiveBytes = null;
+            }
+        }
+
+        var dirtyTiles      = new List<int>(totalTiles);
+        var reusedTileCount = 0;
+
+        foreach (var tileIndex in nonEmptyTiles)
+        {
+            var hash = fingerprint.TileHashes[tileIndex];
+
+            if (reuseSource != null &&
+                !hash.IsZero &&
+                reuseSource.Fingerprint.TileHashes[tileIndex] == hash)
+            {
+                reusedTileCount++;
+                continue;
+            }
+
+            dirtyTiles.Add(tileIndex);
+        }
+
+        var builtChunks    = new GroundCompressedTileChunk?[dirtyTiles.Count];
+        var builtTimings   = new TileTimings?[dirtyTiles.Count];
+        var completedTiles = reusedTileCount;
+
+        progress?.Report(totalTiles > 0 ? completedTiles / (double)totalTiles : 0d);
+
+        if (dirtyTiles.Count > 0)
+        {
+            var nextTile = -1;
+            var maxParallelism = MaxDegreeOfParallelism > 0 ?
+                                     MaxDegreeOfParallelism :
+                                     Math.Max(1, Environment.ProcessorCount);
+            var parallelOptions = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = maxParallelism,
+                CancellationToken      = cancel
+            };
+
+            Parallel.For
+            (
+                0,
+                Math.Min(dirtyTiles.Count, maxParallelism),
+                parallelOptions,
+                (_, state) =>
+                {
+                    ConcurrencySlots?.Wait(cancel);
+
+                    try
+                    {
+                        if (Volatile.Read(ref nextTile) >= dirtyTiles.Count - 1)
+                            return;
+
+                        var scratch = new ThreadScratch(spec.TileSizeXVoxels * spec.TileSizeZVoxels);
+                        using var compressor = new Compressor(2);
+
+                        while (!state.ShouldExitCurrentIteration)
+                        {
+                            var index = Interlocked.Increment(ref nextTile);
+
+                            if (index >= dirtyTiles.Count)
+                                break;
+
+                            cancel.ThrowIfCancellationRequested();
+                            var tileIndex = dirtyTiles[index];
+                            var tileX     = tileIndex % spec.TilesPerAxis;
+                            var tileZ     = tileIndex / spec.TilesPerAxis;
+                            scratch.Reset();
+
+                            var built = BuildTile(tileX, tileZ, tileJobs[tileIndex]!, options, spec, scratch);
+                            builtTimings[index] = built.Timings;
+
+                            if (built.MeshData != null)
+                                builtChunks[index] = GroundNavCodec.CompressTile(built.MeshData, built.DropDownLinks, built.UpwardJumpLinks, compressor);
+
+                            var done = Interlocked.Increment(ref completedTiles);
+                            progress?.Report(done / (double)totalTiles);
+                        }
+                    }
+                    finally
+                    {
+                        ConcurrencySlots?.Release();
+                    }
+                }
+            );
+        }
+        else
+            progress?.Report(1d);
+
+        var finalChunks = new List<GroundCompressedTileChunk>(reusedChunks.Count + dirtyTiles.Count);
+        finalChunks.AddRange(reusedChunks);
+
+        foreach (var chunk in builtChunks)
+            if (chunk != null)
+                finalChunks.Add(chunk);
+
+        finalChunks.Sort((a, b) =>
+        {
+            var cmp = a.TileZ.CompareTo(b.TileZ);
+            return cmp != 0 ? cmp : a.TileX.CompareTo(b.TileX);
+        });
+
+        var totalDropDown   = 0;
+        var totalUpwardJump = 0;
+
+        foreach (var chunk in finalChunks)
+        {
+            totalDropDown   += chunk.DropDownLinks;
+            totalUpwardJump += chunk.UpwardJumpLinks;
+        }
+
+        var totalJobs       = 0;
+        var totalPolys      = 0;
+        var rastTicks       = 0L;
+        var filterTicks     = 0L;
+        var compactTicks    = 0L;
+        var regionsTicks    = 0L;
+        var meshTicks       = 0L;
+        var dropDownTicks   = 0L;
+        var upwardJumpTicks = 0L;
+        var detourTicks     = 0L;
+        var tileTimings     = new List<TileTimings>(dirtyTiles.Count);
+
+        foreach (var maybeTiming in builtTimings)
+        {
+            if (maybeTiming is not { } t)
+                continue;
+
+            totalJobs       += t.Jobs;
+            totalPolys      += t.PolyCount;
+            rastTicks       += t.RasterizeTicks;
+            filterTicks     += t.FilterTicks;
+            compactTicks    += t.CompactTicks;
+            regionsTicks    += t.RegionsTicks;
+            meshTicks       += t.MeshTicks;
+            dropDownTicks   += t.DropDownTicks;
+            upwardJumpTicks += t.UpwardJumpTicks;
+            detourTicks     += t.DetourTicks;
+            tileTimings.Add(t);
+        }
+
+        var diveStartTicks = Stopwatch.GetTimestamp();
+        var builtDiveLayer = rawDiveBytes == null ?
+                                 DiveLayerBuilder.Build(scene, cancel) :
+                                 null;
+        var diveLayerMs = Stopwatch.GetElapsedTime(diveStartTicks).TotalMilliseconds;
+
+        var encodeStartTicks = Stopwatch.GetTimestamp();
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? ".");
+        var metadata = new NavDataMetadata
+        (
+            cacheKey,
+            GroundNavCodec.FORMAT_VERSION,
+            options.CustomizationVersion,
+            buildSignature
+        );
+        var codec = new GroundNavCodec();
+
+        using (var stream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 22, FileOptions.SequentialScan))
+        using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, true))
+        {
+            codec.WriteFromChunks
+            (
+                writer,
+                metadata,
+                meshParams,
+                POLY_MAX_VERTS,
+                totalDropDown,
+                totalUpwardJump,
+                fingerprint,
+                finalChunks,
+                w =>
+                {
+                    if (rawDiveBytes != null)
+                        w.BaseStream.Write(rawDiveBytes, 0, rawDiveBytes.Length);
+                    else
+                        GroundNavCodec.WriteDiveLayer(w, builtDiveLayer!);
+                }
+            );
+            writer.Flush();
+            stream.Flush();
+        }
+
+        var writeMs = Stopwatch.GetElapsedTime(encodeStartTicks).TotalMilliseconds;
+        var wallMs  = Stopwatch.GetElapsedTime(buildStartTicks).TotalMilliseconds;
+
+        LastBuildProfile = new
+        (
+            wallMs,
+            bucketMs,
+            writeMs,
+            diveLayerMs,
+            totalTiles,
+            totalJobs,
+            totalPolys,
+            totalDropDown,
+            totalUpwardJump,
+            TicksToMs(rastTicks),
+            TicksToMs(filterTicks),
+            TicksToMs(compactTicks),
+            TicksToMs(regionsTicks),
+            TicksToMs(meshTicks),
+            TicksToMs(dropDownTicks),
+            TicksToMs(upwardJumpTicks),
+            TicksToMs(detourTicks),
+            FormatSlowestTiles(tileTimings),
+            reusedTileCount
+        );
+    }
+
+    internal static TileGridSpec CreateGridSpec()
     {
         var tilesPerAxis         = Math.Max(1, (int)MathF.Ceiling(WorldBounds.EXTENT / TILE_WORLD_SIZE));
         var tileWorldSize        = WorldBounds.EXTENT / tilesPerAxis;
@@ -377,7 +697,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
         );
     }
 
-    private static List<GroundRasterizer.TileJob>?[] BucketScene
+    internal static List<GroundRasterizer.TileJob>?[] BucketScene
     (
         BuildScene   scene,
         TileGridSpec spec

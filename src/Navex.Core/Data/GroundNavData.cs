@@ -1,4 +1,5 @@
 using DotRecast.Detour;
+using Navex.Core.Build;
 using Navex.Core.Data.Ground;
 
 namespace Navex.Core.Data;
@@ -30,6 +31,8 @@ public sealed class GroundNavData
     public int GeneratedDropDownLinkCount { get; } = generatedDropDownLinkCount;
 
     public int GeneratedUpwardJumpLinkCount { get; } = generatedUpwardJumpLinkCount;
+
+    public GroundSceneFingerprint? Fingerprint { get; init; }
 
     public void Release() =>
         Mesh.Release();

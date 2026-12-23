@@ -89,6 +89,7 @@ try
                                                    scene,
                                                    options,
                                                    outputPath,
+                                                   manifest.BaseGroundPath,
                                                    reporter,
                                                    0,
                                                    null,
@@ -113,6 +114,7 @@ try
                                                    scene,
                                                    options,
                                                    outputPath,
+                                                   manifest.BaseFlightPath,
                                                    channel,
                                                    0,
                                                    null,
@@ -196,6 +198,7 @@ static async Task<(string GroundPath, string FlightPath, string ProfileSummary)>
                 scene,
                 flightOptions,
                 flightOutputPath,
+                manifest.BaseFlightPath,
                 channel,
                 totalSlots,
                 concurrencySlots,
@@ -232,6 +235,7 @@ static async Task<(string GroundPath, string FlightPath, string ProfileSummary)>
                                                    scene,
                                                    groundOptions,
                                                    groundOutputPath,
+                                                   manifest.BaseGroundPath,
                                                    groundReporter,
                                                    groundMaxConcurrency,
                                                    concurrencySlots,
@@ -269,12 +273,13 @@ static async Task<(string GroundPath, string FlightPath, string ProfileSummary)>
     }
 }
 
-static async Task<(string OutputPath, string ProfileSummary)> BuildAndWriteGroundAsync
+static Task<(string OutputPath, string ProfileSummary)> BuildAndWriteGroundAsync
 (
     string                 cacheKey,
     BuildScene             scene,
     GroundBuildOptions     options,
     string                 outputPath,
+    string?                baseGroundPath,
     IBuildProgressReporter reporter,
     int                    maxDegreeOfParallelism,
     SemaphoreSlim?         concurrencySlots,
@@ -286,31 +291,17 @@ static async Task<(string OutputPath, string ProfileSummary)> BuildAndWriteGroun
         MaxDegreeOfParallelism = maxDegreeOfParallelism,
         ConcurrencySlots       = concurrencySlots
     };
-    var groundData = groundBuilder.Build(cacheKey, scene, options, reporter, cancel);
-    var encodeMs   = 0d;
 
-    try
-    {
-        var encodeStart = Stopwatch.GetTimestamp();
-        Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? ".");
-        var codec = new GroundNavCodec();
-
-        await using var stream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 22, FileOptions.SequentialScan);
-        await using var writer = new BinaryWriter(stream, Encoding.UTF8, true);
-        codec.Write(writer, groundData);
-        writer.Flush();
-        await stream.FlushAsync(cancel);
-        encodeMs = Stopwatch.GetElapsedTime(encodeStart).TotalMilliseconds;
-    }
-    finally
-    {
-        groundData.Release();
-    }
+    var writeStart = Stopwatch.GetTimestamp();
+    groundBuilder.BuildIncrementalToFile(cacheKey, scene, options, outputPath, baseGroundPath, reporter, cancel);
+    var totalBuildMs = Stopwatch.GetElapsedTime(writeStart).TotalMilliseconds;
+    _ = totalBuildMs;
 
     var fileSizeMB = new FileInfo(outputPath).Length / (1024d * 1024d);
     var buildText  = groundBuilder.LastBuildProfile?.FormatSummary() ?? "n/a";
-    var summary    = string.Create(CultureInfo.InvariantCulture, $"{buildText} | Encode={encodeMs:F0}ms ({fileSizeMB:F2}MB)");
-    return (outputPath, summary);
+    var writeMs    = groundBuilder.LastBuildProfile?.AddTileMs ?? 0d;
+    var summary    = string.Create(CultureInfo.InvariantCulture, $"{buildText} | Encode={writeMs:F0}ms ({fileSizeMB:F2}MB)");
+    return Task.FromResult((outputPath, summary));
 }
 
 static async Task<(string OutputPath, string ProfileSummary)> BuildAndWriteFlightAsync
@@ -319,6 +310,7 @@ static async Task<(string OutputPath, string ProfileSummary)> BuildAndWriteFligh
     BuildScene         scene,
     FlightBuildOptions options,
     string             outputPath,
+    string?            baseFlightPath,
     WorkerPipeChannel  channel,
     int                maxDegreeOfParallelism,
     SemaphoreSlim?     concurrencySlots,
@@ -331,7 +323,36 @@ static async Task<(string OutputPath, string ProfileSummary)> BuildAndWriteFligh
         MaxDegreeOfParallelism = maxDegreeOfParallelism,
         ConcurrencySlots       = concurrencySlots
     };
-    var flightData = flightBuilder.Build(cacheKey, scene, options, reporter, cancel);
+
+    Navex.Core.Data.Flight.FlightVolume? baseVolume      = null;
+    FlightSceneFingerprint?              baseFingerprint = null;
+
+    if (!string.IsNullOrWhiteSpace(baseFlightPath) && File.Exists(baseFlightPath))
+    {
+        try
+        {
+            var sig = FlightBuildOptions.ComputeBuildSignature();
+            await using var baseStream = new FileStream(baseFlightPath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan);
+            var reused = FlightNavCodec.TryReadVolumeForReuse(baseStream, options.CustomizationVersion, sig, cancel);
+
+            if (reused != null)
+            {
+                baseVolume      = reused.Value.Volume;
+                baseFingerprint = reused.Value.Fingerprint;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            baseVolume      = null;
+            baseFingerprint = null;
+        }
+    }
+
+    var flightData = flightBuilder.Build(cacheKey, scene, options, baseVolume, baseFingerprint, reporter, cancel);
 
     var encodeStart = Stopwatch.GetTimestamp();
     Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? ".");

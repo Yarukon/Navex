@@ -4,17 +4,56 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DotRecast.Detour;
+using Navex.Core.Build;
+using Navex.Core.Build.Ground.Enums;
 using Navex.Core.Data;
 using Navex.Core.Data.Ground;
 using ZstdSharp;
 
 namespace Navex.Core.Codec;
 
+public sealed record GroundCompressedTileChunk
+(
+    int    TileX,
+    int    TileZ,
+    byte[] CompressedData,
+    int    CompressedBytes,
+    int    UncompressedBytes,
+    int    DropDownLinks,
+    int    UpwardJumpLinks
+);
+
+public readonly record struct GroundReuseTileEntry
+(
+    int  TileX,
+    int  TileZ,
+    long Offset,
+    int  CompressedBytes,
+    int  UncompressedBytes,
+    int  DropDownLinks,
+    int  UpwardJumpLinks
+);
+
+public sealed record GroundReuseSource
+(
+    NavDataMetadata        Metadata,
+    DtNavMeshParams        MeshParams,
+    int                    MaxVertsPerPoly,
+    GroundSceneFingerprint Fingerprint,
+    long                   DiveLayerOffset,
+    int                    DiveLayerLength,
+    GroundReuseTileEntry[] Tiles
+);
+
 public sealed class GroundNavCodec : IGroundNavCodec
 {
     public const uint MAGIC = 0x4758564Eu;
 
-    public const int FORMAT_VERSION = 3;
+    public const uint FOOTER_MAGIC = 0x4647584Eu;
+
+    public const int FORMAT_VERSION = 4;
+
+    private const int TRAILER_BYTES = sizeof(long) + sizeof(uint);
 
     private const int ZSTD_COMPRESSION_LEVEL = 2;
 
@@ -30,10 +69,11 @@ public sealed class GroundNavCodec : IGroundNavCodec
 
     private readonly record struct CompressedTile
     (
-        long   TileRef,
-        byte[] Data,
-        int    CompressedBytes,
-        int    UncompressedBytes
+        long                TileRef,
+        byte[]              Data,
+        int                 CompressedBytes,
+        int                 UncompressedBytes,
+        GroundTileReuseMeta Meta
     );
 
     private readonly record struct TileEntry
@@ -43,6 +83,12 @@ public sealed class GroundNavCodec : IGroundNavCodec
         int  CompressedBytes,
         int  UncompressedBytes
     );
+
+    public static bool IsSupportedFormatVersion
+    (
+        int formatVersion
+    ) =>
+        formatVersion is >= 3 and <= FORMAT_VERSION;
 
     public void Write
     (
@@ -94,7 +140,9 @@ public sealed class GroundNavCodec : IGroundNavCodec
                     {
                         WriteMeshTile(rawBuffer.AsSpan(0, rawSize), active.Data);
                         var compressed = CompressChunk(compressor, rawBuffer.AsSpan(0, rawSize));
-                        compressedTiles[i] = new(active.TileRef, compressed, compressed.Length, rawSize);
+                        var (dropDown, upwardJump) = CountOffMeshLinks(active.Data);
+                        var meta = new GroundTileReuseMeta(active.Data.header.x, active.Data.header.y, dropDown, upwardJump);
+                        compressedTiles[i] = new(active.TileRef, compressed, compressed.Length, rawSize, meta);
                     }
                     finally
                     {
@@ -139,7 +187,126 @@ public sealed class GroundNavCodec : IGroundNavCodec
         foreach (var tile in compressedTiles)
             writer.BaseStream.Write(tile.Data, 0, tile.CompressedBytes);
 
+        var diveLayerOffset = writer.BaseStream.Position;
         WriteDiveLayer(writer, data.DiveLayer);
+        var diveLayerLength = checked((int)(writer.BaseStream.Position - diveLayerOffset));
+
+        if (data.Fingerprint != null)
+        {
+            var metas = new GroundTileReuseMeta[compressedTiles.Length];
+
+            for (var i = 0; i < compressedTiles.Length; ++i)
+                metas[i] = compressedTiles[i].Meta;
+
+            WriteFooter(writer, data.Fingerprint, diveLayerOffset, diveLayerLength, metas);
+        }
+    }
+
+    public void WriteFromChunks
+    (
+        BinaryWriter                             writer,
+        NavDataMetadata                          metadata,
+        DtNavMeshParams                          meshParams,
+        int                                      maxVertsPerPoly,
+        int                                      dropDownCount,
+        int                                      upwardJumpCount,
+        GroundSceneFingerprint                   fingerprint,
+        IReadOnlyList<GroundCompressedTileChunk> chunks,
+        Action<BinaryWriter>                     writeDiveLayer
+    )
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        ArgumentNullException.ThrowIfNull(metadata);
+        ArgumentNullException.ThrowIfNull(fingerprint);
+        ArgumentNullException.ThrowIfNull(chunks);
+        ArgumentNullException.ThrowIfNull(writeDiveLayer);
+        EnsureLittleEndian();
+
+        writer.Write(MAGIC);
+        writer.Write(FORMAT_VERSION);
+        writer.Write(metadata.CacheKey);
+        writer.Write(metadata.CustomizationVersion);
+        writer.Write(metadata.BuildSignature);
+        writer.Write(dropDownCount);
+        writer.Write(upwardJumpCount);
+
+        writer.Write(meshParams.orig.X);
+        writer.Write(meshParams.orig.Y);
+        writer.Write(meshParams.orig.Z);
+        writer.Write(meshParams.tileWidth);
+        writer.Write(meshParams.tileHeight);
+        writer.Write(meshParams.maxTiles);
+        writer.Write(meshParams.maxPolys);
+        writer.Write(maxVertsPerPoly);
+        writer.Write(chunks.Count);
+
+        var payloadCursor = writer.BaseStream.Position + ((long)chunks.Count * TILE_ENTRY_BYTES);
+
+        for (var i = 0; i < chunks.Count; ++i)
+        {
+            var chunk = chunks[i];
+            writer.Write(0L);
+            writer.Write(payloadCursor);
+            writer.Write(chunk.CompressedBytes);
+            writer.Write(chunk.UncompressedBytes);
+            payloadCursor += chunk.CompressedBytes;
+        }
+
+        for (var i = 0; i < chunks.Count; ++i)
+        {
+            var chunk = chunks[i];
+            writer.BaseStream.Write(chunk.CompressedData, 0, chunk.CompressedBytes);
+        }
+
+        var diveLayerOffset = writer.BaseStream.Position;
+        writeDiveLayer(writer);
+        var diveLayerLength = checked((int)(writer.BaseStream.Position - diveLayerOffset));
+
+        var metas = new GroundTileReuseMeta[chunks.Count];
+
+        for (var i = 0; i < chunks.Count; ++i)
+        {
+            var chunk = chunks[i];
+            metas[i] = new(chunk.TileX, chunk.TileZ, chunk.DropDownLinks, chunk.UpwardJumpLinks);
+        }
+
+        WriteFooter(writer, fingerprint, diveLayerOffset, diveLayerLength, metas);
+    }
+
+    public static GroundCompressedTileChunk CompressTile
+    (
+        DtMeshData  data,
+        int         dropDownLinks,
+        int         upwardJumpLinks,
+        Compressor? sharedCompressor = null
+    )
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        EnsureLittleEndian();
+
+        var rawSize   = MeasureMeshTileBytes(data);
+        var rawBuffer = ArrayPool<byte>.Shared.Rent(rawSize);
+
+        try
+        {
+            WriteMeshTile(rawBuffer.AsSpan(0, rawSize), data);
+
+            byte[] compressed;
+
+            if (sharedCompressor != null)
+                compressed = CompressChunk(sharedCompressor, rawBuffer.AsSpan(0, rawSize));
+            else
+            {
+                using var compressor = new Compressor(ZSTD_COMPRESSION_LEVEL);
+                compressed = CompressChunk(compressor, rawBuffer.AsSpan(0, rawSize));
+            }
+
+            return new(data.header.x, data.header.y, compressed, compressed.Length, rawSize, dropDownLinks, upwardJumpLinks);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rawBuffer);
+        }
     }
 
     public NavCodecReadResult<GroundNavData>? TryRead
@@ -148,6 +315,153 @@ public sealed class GroundNavCodec : IGroundNavCodec
         int               expectedCustomizationVersion,
         string            expectedBuildSignature,
         CancellationToken cancel = default
+    ) =>
+        TryReadCore(reader, expectedCustomizationVersion, expectedBuildSignature, true, cancel);
+
+    public NavCodecReadResult<GroundNavData>? TryReadWithoutVersionCheck
+    (
+        BinaryReader      reader,
+        CancellationToken cancel = default
+    ) =>
+        TryReadCore(reader, 0, string.Empty, false, cancel);
+
+    public static GroundSceneFingerprint? TryReadFingerprint
+    (
+        Stream stream,
+        int    expectedCustomizationVersion,
+        string expectedBuildSignature
+    )
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        EnsureLittleEndian();
+
+        if (!stream.CanSeek || stream.Length < sizeof(uint) + sizeof(int))
+            return null;
+
+        stream.Position = 0;
+        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, true);
+
+        var magic         = reader.ReadUInt32();
+        var formatVersion = reader.ReadInt32();
+
+        if (magic != MAGIC || formatVersion != FORMAT_VERSION)
+            return null;
+
+        _ = reader.ReadString();
+        var customizationVersion = reader.ReadInt32();
+        var buildSignature       = reader.ReadString();
+
+        if (customizationVersion != expectedCustomizationVersion ||
+            !string.Equals(buildSignature, expectedBuildSignature, StringComparison.Ordinal))
+            return null;
+
+        var footer = TryReadFooter(stream, reader);
+        return footer?.Fingerprint;
+    }
+
+    public static GroundReuseSource? TryReadReuseSource
+    (
+        Stream stream,
+        int    expectedCustomizationVersion,
+        string expectedBuildSignature
+    )
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        EnsureLittleEndian();
+
+        if (!stream.CanSeek || stream.Length < sizeof(uint) + sizeof(int) + TRAILER_BYTES)
+            return null;
+
+        stream.Position = 0;
+        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, true);
+
+        var magic         = reader.ReadUInt32();
+        var formatVersion = reader.ReadInt32();
+
+        if (magic != MAGIC || formatVersion != FORMAT_VERSION)
+            return null;
+
+        var cacheKey             = reader.ReadString();
+        var customizationVersion = reader.ReadInt32();
+        var buildSignature       = reader.ReadString();
+
+        if (customizationVersion != expectedCustomizationVersion ||
+            !string.Equals(buildSignature, expectedBuildSignature, StringComparison.Ordinal))
+            return null;
+
+        _ = reader.ReadInt32();
+        _ = reader.ReadInt32();
+
+        var meshParams = new DtNavMeshParams
+        {
+            orig       = new(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
+            tileWidth  = reader.ReadSingle(),
+            tileHeight = reader.ReadSingle(),
+            maxTiles   = reader.ReadInt32(),
+            maxPolys   = reader.ReadInt32()
+        };
+        var maxVertsPerPoly = reader.ReadInt32();
+        var tileCount       = reader.ReadInt32();
+
+        if (maxVertsPerPoly is <= 0 or > DtPoly.MAX_VERTS || tileCount < 0)
+            return null;
+
+        var rawEntries = new TileEntry[tileCount];
+
+        for (var i = 0; i < tileCount; ++i)
+        {
+            rawEntries[i] = new
+            (
+                reader.ReadInt64(),
+                reader.ReadInt64(),
+                reader.ReadInt32(),
+                reader.ReadInt32()
+            );
+        }
+
+        var footer = TryReadFooter(stream, reader);
+
+        if (footer == null || footer.Value.TileMetas.Length != tileCount)
+            return null;
+
+        var tiles = new GroundReuseTileEntry[tileCount];
+
+        for (var i = 0; i < tileCount; ++i)
+        {
+            var entry = rawEntries[i];
+            var meta  = footer.Value.TileMetas[i];
+            tiles[i] = new
+            (
+                meta.TileX,
+                meta.TileZ,
+                entry.Offset,
+                entry.CompressedBytes,
+                entry.UncompressedBytes,
+                meta.DropDownLinks,
+                meta.UpwardJumpLinks
+            );
+        }
+
+        var metadata = new NavDataMetadata(cacheKey, formatVersion, customizationVersion, buildSignature);
+        return new
+        (
+            metadata,
+            meshParams,
+            maxVertsPerPoly,
+            footer.Value.Fingerprint,
+            footer.Value.DiveLayerOffset,
+            footer.Value.DiveLayerLength,
+            tiles
+        );
+    }
+
+    private NavCodecReadResult<GroundNavData>? TryReadCore
+    (
+        BinaryReader      reader,
+        int               expectedCustomizationVersion,
+        string            expectedBuildSignature,
+        bool              validateVersion,
+        CancellationToken cancel
     )
     {
         ArgumentNullException.ThrowIfNull(reader);
@@ -161,16 +475,16 @@ public sealed class GroundNavCodec : IGroundNavCodec
         var magic         = reader.ReadUInt32();
         var formatVersion = reader.ReadInt32();
 
-        if (magic         != MAGIC ||
-            formatVersion != FORMAT_VERSION)
+        if (magic != MAGIC || !IsSupportedFormatVersion(formatVersion))
             return null;
 
         var cacheKey             = reader.ReadString();
         var customizationVersion = reader.ReadInt32();
         var buildSignature       = reader.ReadString();
 
-        if (customizationVersion != expectedCustomizationVersion ||
-            !string.Equals(buildSignature, expectedBuildSignature, StringComparison.Ordinal))
+        if (validateVersion &&
+            (customizationVersion != expectedCustomizationVersion ||
+             !string.Equals(buildSignature, expectedBuildSignature, StringComparison.Ordinal)))
             return null;
 
         var dropDownCount   = reader.ReadInt32();
@@ -273,13 +587,201 @@ public sealed class GroundNavCodec : IGroundNavCodec
         }
 
         var diveLayer = ReadDiveLayer(reader);
-        var metadata  = new NavDataMetadata(cacheKey, formatVersion, customizationVersion, buildSignature);
-        var ground    = new GroundNavData(metadata, mesh, dropDownCount, upwardJumpCount, diveLayer);
-        var duration  = Stopwatch.GetElapsedTime(startTimestamp);
+        GroundSceneFingerprint? fingerprint = null;
+
+        if (formatVersion >= 4 && reader.BaseStream.CanSeek)
+        {
+            var footer = TryReadFooter(reader.BaseStream, reader);
+            fingerprint = footer?.Fingerprint;
+        }
+
+        var metadata = new NavDataMetadata(cacheKey, formatVersion, customizationVersion, buildSignature);
+        var ground = new GroundNavData(metadata, mesh, dropDownCount, upwardJumpCount, diveLayer)
+        {
+            Fingerprint = fingerprint
+        };
+        var duration = Stopwatch.GetElapsedTime(startTimestamp);
         return new(ground, compressedTotal, rawTotal, duration);
     }
 
-    private static void WriteDiveLayer
+    private readonly record struct FooterData
+    (
+        GroundSceneFingerprint Fingerprint,
+        long                   DiveLayerOffset,
+        int                    DiveLayerLength,
+        GroundTileReuseMeta[]  TileMetas
+    );
+
+    private static void WriteFooter
+    (
+        BinaryWriter           writer,
+        GroundSceneFingerprint fingerprint,
+        long                   diveLayerOffset,
+        int                    diveLayerLength,
+        GroundTileReuseMeta[]  tileMetas
+    )
+    {
+        var footerOffset = writer.BaseStream.Position;
+        fingerprint.SceneHash.Write(writer);
+        fingerprint.DiveHash.Write(writer);
+        writer.Write(fingerprint.TilesPerAxis);
+        writer.Write(diveLayerOffset);
+        writer.Write(diveLayerLength);
+
+        using var compressor = new Compressor(ZSTD_COMPRESSION_LEVEL);
+
+        var tileHashBytes = MemoryMarshal.AsBytes(fingerprint.TileHashes.AsSpan());
+        var compressedHashes = CompressChunk(compressor, tileHashBytes);
+        writer.Write(compressedHashes.Length);
+        writer.Write(tileHashBytes.Length);
+        writer.BaseStream.Write(compressedHashes, 0, compressedHashes.Length);
+
+        writer.Write(tileMetas.Length);
+
+        if (tileMetas.Length > 0)
+        {
+            var metaBytes      = MemoryMarshal.AsBytes(tileMetas.AsSpan());
+            var compressedMeta = CompressChunk(compressor, metaBytes);
+            writer.Write(compressedMeta.Length);
+            writer.Write(metaBytes.Length);
+            writer.BaseStream.Write(compressedMeta, 0, compressedMeta.Length);
+        }
+
+        writer.Write(footerOffset);
+        writer.Write(FOOTER_MAGIC);
+    }
+
+    private static FooterData? TryReadFooter
+    (
+        Stream       stream,
+        BinaryReader reader
+    )
+    {
+        var length = stream.Length;
+
+        if (length < TRAILER_BYTES)
+            return null;
+
+        stream.Position = length - TRAILER_BYTES;
+        var footerOffset = reader.ReadInt64();
+        var footerMagic  = reader.ReadUInt32();
+
+        if (footerMagic != FOOTER_MAGIC ||
+            footerOffset <= 0 ||
+            footerOffset >= length - TRAILER_BYTES)
+            return null;
+
+        stream.Position = footerOffset;
+        var sceneHash       = GeometryHash128.Read(reader);
+        var diveHash        = GeometryHash128.Read(reader);
+        var tilesPerAxis    = reader.ReadInt32();
+        var diveLayerOffset = reader.ReadInt64();
+        var diveLayerLength = reader.ReadInt32();
+
+        if (tilesPerAxis <= 0 ||
+            diveLayerOffset <= 0 ||
+            diveLayerLength < 0 ||
+            diveLayerOffset + diveLayerLength > footerOffset)
+            return null;
+
+        var expectedHashCount = tilesPerAxis * tilesPerAxis;
+        var hashCompBytes     = reader.ReadInt32();
+        var hashRawBytes      = reader.ReadInt32();
+
+        if (hashCompBytes <= 0 ||
+            hashRawBytes != expectedHashCount * Unsafe.SizeOf<GeometryHash128>() ||
+            stream.Position + hashCompBytes > length - TRAILER_BYTES)
+            return null;
+
+        using var decompressor = new Decompressor();
+        var       hashCompPool = ArrayPool<byte>.Shared.Rent(hashCompBytes);
+        var       hashRawPool  = ArrayPool<byte>.Shared.Rent(hashRawBytes);
+        GeometryHash128[] tileHashes;
+
+        try
+        {
+            stream.ReadExactly(hashCompPool.AsSpan(0, hashCompBytes));
+            DecompressChunk(decompressor, hashCompPool.AsSpan(0, hashCompBytes), hashRawPool.AsSpan(0, hashRawBytes));
+            var offset = 0;
+            tileHashes = ReadStructArray<GeometryHash128>(hashRawPool.AsSpan(0, hashRawBytes), ref offset, expectedHashCount);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(hashRawPool);
+            ArrayPool<byte>.Shared.Return(hashCompPool);
+        }
+
+        var metaCount = reader.ReadInt32();
+
+        if (metaCount < 0)
+            return null;
+
+        GroundTileReuseMeta[] metas;
+
+        if (metaCount == 0)
+            metas = [];
+        else
+        {
+            var metaCompBytes = reader.ReadInt32();
+            var metaRawBytes  = reader.ReadInt32();
+
+            if (metaCompBytes <= 0 ||
+                metaRawBytes != metaCount * Unsafe.SizeOf<GroundTileReuseMeta>() ||
+                stream.Position + metaCompBytes > length - TRAILER_BYTES)
+                return null;
+
+            var metaCompPool = ArrayPool<byte>.Shared.Rent(metaCompBytes);
+            var metaRawPool  = ArrayPool<byte>.Shared.Rent(metaRawBytes);
+
+            try
+            {
+                stream.ReadExactly(metaCompPool.AsSpan(0, metaCompBytes));
+                DecompressChunk(decompressor, metaCompPool.AsSpan(0, metaCompBytes), metaRawPool.AsSpan(0, metaRawBytes));
+                var offset = 0;
+                metas = ReadStructArray<GroundTileReuseMeta>(metaRawPool.AsSpan(0, metaRawBytes), ref offset, metaCount);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(metaRawPool);
+                ArrayPool<byte>.Shared.Return(metaCompPool);
+            }
+        }
+
+        var fingerprint = new GroundSceneFingerprint(sceneHash, diveHash, tilesPerAxis, tileHashes);
+        return new(fingerprint, diveLayerOffset, diveLayerLength, metas);
+    }
+
+    private static (int DropDown, int UpwardJump) CountOffMeshLinks
+    (
+        DtMeshData data
+    )
+    {
+        if (data.header == null || data.offMeshCons == null || data.polys == null)
+            return (0, 0);
+
+        var dropDown   = 0;
+        var upwardJump = 0;
+        var count      = data.header.offMeshConCount;
+
+        for (var i = 0; i < count; ++i)
+        {
+            var polyIndex = data.offMeshCons[i].poly;
+
+            if ((uint)polyIndex >= (uint)data.polys.Length)
+                continue;
+
+            var area = data.polys[polyIndex].GetArea();
+
+            if (area == (int)NavmeshArea.GeneratedDropDown)
+                dropDown++;
+            else if (area == (int)NavmeshArea.GeneratedUpwardJump)
+                upwardJump++;
+        }
+
+        return (dropDown, upwardJump);
+    }
+
+    public static void WriteDiveLayer
     (
         BinaryWriter  writer,
         DiveLayerData diveLayer
