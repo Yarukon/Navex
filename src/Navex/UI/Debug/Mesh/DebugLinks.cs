@@ -43,12 +43,6 @@ public sealed class DebugLinks
     {
         using var n = tree.Node($"逻辑连接 ({linkSet.Count})###links", linkSet.Count == 0);
 
-        if (n.SelectedOrHovered)
-        {
-            foreach (var link in linkSet.Links)
-                DrawLink(link.Start, link.End, LinkColor(link.Kind), link.Bidirectional);
-        }
-
         if (n.Opened)
         {
             for (var i = 0; i < linkSet.Count; ++i)
