@@ -1,5 +1,4 @@
 using System.Numerics;
-using Dalamud.Bindings.ImGui;
 using DotRecast.Detour;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision.Math;
 using Navex.Core.Build.Ground.Enums;
@@ -30,9 +29,7 @@ public class DebugDetourNavmesh
         public EffectMesh.Data? VisuDetail;
     }
 
-    private PerTile[] _perTile                            = new PerTile[navmesh.GetParams().maxTiles];
-    private float     _closedListRenderHorizontalDistance = 50f;
-    private float     _closedListRenderVerticalDistance   = 10f;
+    private PerTile[] _perTile = new PerTile[navmesh.GetParams().maxTiles];
 
     private static Vector4 _colAreaNull        = new(0.00f, 0.00f, 0.00f, 0.25f);
     private static Vector4 _colAreaGround      = new(0.00f, 0.75f, 1.00f, 0.50f);
@@ -78,9 +75,14 @@ public class DebugDetourNavmesh
         float verticalDistance
     )
     {
-        _closedListRenderHorizontalDistance = horizontalDistance;
-        _closedListRenderVerticalDistance   = verticalDistance;
-        VisualizeWithClosedList();
+        var playerPosition = dd.WorldState.ReferencePosition;
+
+        for (var i = 0; i < _perTile.Length; ++i)
+        {
+            var tile = navmesh.GetTile(i);
+            if (tile.data != null)
+                VisualizeDetailPolygons(tile, true, playerPosition, horizontalDistance, verticalDistance);
+        }
     }
 
     public void DrawOffMeshConnectionsOverlay
@@ -156,15 +158,8 @@ public class DebugDetourNavmesh
         ref readonly var param = ref navmesh.GetParams();
         tree.LeafNode($"原点：{param.orig}");
         tree.LeafNode($"区块大小：{param.tileWidth:f3}x{param.tileHeight:f3} (每区块最多 {param.maxPolys} 个多边形)");
-        ImGui.SetNextItemWidth(220 * ImGui.GetIO().FontGlobalScale);
-        ImGui.SliderFloat("ClosedList 水平渲染距离###closedListRenderHorizontalDistance", ref _closedListRenderHorizontalDistance, 2f, 500f, "%.0f");
-        ImGui.SetNextItemWidth(220 * ImGui.GetIO().FontGlobalScale);
-        ImGui.SliderFloat("ClosedList 垂直渲染距离###closedListRenderVerticalDistance", ref _closedListRenderVerticalDistance, 1f, 100f, "%.0f");
 
         using var nt = tree.Node($"区块 (最多 {param.maxTiles} 个)###tiles");
-        if (nt.SelectedOrHovered)
-            VisualizeWithClosedList();
-
         if (nt.Opened)
         {
             for (var i = 0; i < param.maxTiles; ++i)
@@ -471,20 +466,6 @@ public class DebugDetourNavmesh
         }
 
         return perTile.VisuDetail;
-    }
-
-    private void VisualizeWithClosedList()
-    {
-        var playerPosition        = dd.WorldState.ReferencePosition;
-        var maxHorizontalDistance = _closedListRenderHorizontalDistance;
-        var maxVerticalDistance   = _closedListRenderVerticalDistance;
-
-        for (var i = 0; i < _perTile.Length; ++i)
-        {
-            var tile = navmesh.GetTile(i);
-            if (tile.data != null)
-                VisualizeDetailPolygons(tile, true, playerPosition, maxHorizontalDistance, maxVerticalDistance);
-        }
     }
 
     private void VisualizeRoughPolygons
