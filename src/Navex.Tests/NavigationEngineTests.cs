@@ -5,6 +5,7 @@ using Navex.Core.Build.Flight;
 using Navex.Core.Build.Ground;
 using Navex.Core.Build.Models;
 using Navex.Core.Data;
+using Navex.Core.Data.Ground;
 using Navex.Core.Geometry;
 using Navex.Core.Navigation.Enums;
 using Navex.Core.Plan;
@@ -2302,6 +2303,78 @@ public sealed class NavigationEngineTests
         {
             groundData.Release();
         }
+    }
+
+    [Fact]
+    public void FlightPlannerWithSurfaceFloorStaysAboveDiveSurfaceFromWaterSurfaceStart()
+    {
+        var scene = new BuildScene();
+        scene.Meshes.Add("dive-entry", CreateQuadMesh(MeshType.FileMesh, 0f, 60f, 0f, 20f, -0.6f, 0xA06400UL));
+        scene.Meshes.Add("dive-exit",  CreateDownwardQuadMesh(MeshType.FileMesh, 0f, 60f, 0f, 20f, -20.0f, 0x1202400UL));
+        scene.Meshes.Add("seabed",     CreateQuadMesh(MeshType.Terrain, 0f, 60f, 0f, 20f, -38.0f, 0x207404UL));
+        // Small surface obstacle forcing the planner to go around rather than just direct LOS.
+        scene.Meshes.Add("pillar", CreateBoxMesh(MeshType.FileMesh, new(25f, -5f, 7f), new(29f, 15f, 13f), 0x2000UL));
+
+        var groundData = new GroundNavBuilder().Build("test-surface-floor-water-start", scene, new());
+        var flightData = new FlightNavBuilder().Build("test-surface-floor-water-start", scene, new());
+
+        try
+        {
+            var flightPlanner = new FlightPlanner();
+            var surfaceY      = -0.6f + DiveLayerData.SURFACE_FLIGHT_CLEARANCE;
+            var from          = new Vector3(10f, -0.4f, 10f);
+            var to            = new Vector3(45f, -1.11f, 10f);
+
+            var path = flightPlanner.Plan
+            (
+                flightData,
+                new(from, to, 0.25f, null, groundData.DiveLayer)
+            );
+
+            Assert.True(path.Succeeded);
+            Assert.NotEmpty(path.Steps);
+            Assert.All(path.Steps, step =>
+            {
+                Assert.True(step.Start.Y >= surfaceY - 1e-3f, $"Step start dipped below surface: {step.Start} (floor={surfaceY})");
+                Assert.True(step.End.Y   >= surfaceY - 1e-3f, $"Step end dipped below surface: {step.End} (floor={surfaceY})");
+            });
+        }
+        finally
+        {
+            groundData.Release();
+        }
+    }
+
+    [Fact]
+    public void DiveLayerDataAndFlightPlannerRespectDiveEntryOnlySurfaceFloor()
+    {
+        var entryHeights = Enumerable.Repeat(-0.6f, 30 * 10).ToArray();
+        var exitHeights  = Enumerable.Repeat(float.NaN, 30 * 10).ToArray();
+        var diveLayer    = new DiveLayerData(0f, 0f, 2f, 30, 10, entryHeights, exitHeights);
+        var surfaceY     = -0.6f + DiveLayerData.SURFACE_FLIGHT_CLEARANCE;
+
+        Assert.True(diveLayer.TryGetDiveSurfaceY(10f, 10f, out var sampled));
+        Assert.Equal(surfaceY, sampled, 3);
+
+        var scene = new BuildScene();
+        scene.Meshes.Add("dive-entry", CreateQuadMesh(MeshType.FileMesh, 0f, 60f, 0f, 20f, -0.6f, 0xA06400UL));
+        scene.Meshes.Add("seabed",     CreateQuadMesh(MeshType.Terrain, 0f, 60f, 0f, 20f, -38.0f, 0x207404UL));
+        scene.Meshes.Add("pillar",     CreateBoxMesh(MeshType.FileMesh, new(25f, -5f, 7f), new(29f, 15f, 13f), 0x2000UL));
+
+        var flightData = new FlightNavBuilder().Build("test-dive-entry-only-surface-floor", scene, new());
+        var path = new FlightPlanner().Plan
+        (
+            flightData,
+            new(new(10f, -0.1f, 10f), new(45f, -3.75f, 10f), 0.25f, null, diveLayer)
+        );
+
+        Assert.True(path.Succeeded);
+        Assert.NotEmpty(path.Steps);
+        Assert.All(path.Steps, step =>
+        {
+            Assert.True(step.Start.Y >= surfaceY - 1e-3f, $"Step start dipped below DiveEntry-only surface: {step.Start} (floor={surfaceY})");
+            Assert.True(step.End.Y   >= surfaceY - 1e-3f, $"Step end dipped below DiveEntry-only surface: {step.End} (floor={surfaceY})");
+        });
     }
 
     private static HybridPlanner CreateHybridPlanner() =>

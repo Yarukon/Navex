@@ -2,7 +2,10 @@ using System.Diagnostics;
 using System.Numerics;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
+using DotRecast.Detour;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
+using Navex.Core.Build.Ground.Enums;
+using Navex.Core.Data.Ground;
 using Navex.Core.Extensions;
 using Navex.Core.Geometry;
 using Navex.Core.Navigation.Enums;
@@ -83,6 +86,13 @@ public sealed class NavigationMoveExecutor
     private const float DIVE_ENTRY_TRIGGER_RADIUS_SQ = 2.0f * 2.0f;
 
     private const float DIVE_EXIT_TRIGGER_RADIUS_SQ = 2.5f * 2.5f;
+
+    private static readonly DtQueryDefaultFilter GroundAndWaterFilter = new
+    (
+        (int)(NavmeshPolyFlags.Ground | NavmeshPolyFlags.Water),
+        (int)NavmeshPolyFlags.Unreachable,
+        []
+    );
 
     private enum JumpExecutionPhase
     {
@@ -809,7 +819,7 @@ public sealed class NavigationMoveExecutor
             NavigationActionKind.Jump       => IsJumpStepReached(step, currentPos, prevPos, tolerance, isFinalStep, nextStepEnd),
             NavigationActionKind.Teleport   => IsTransferStepReached(step, currentPos, tolerance),
             NavigationActionKind.ClientPath => IsTransferStepReached(step, currentPos, tolerance),
-            _                               => !(isFinalStep && IsFlying) &&
+            _                               => !(isFinalStep && IsFlying && !IsWaterSurfacePoint(step.End)) &&
                                                IsGroundStepReached(step, currentPos, prevPos, tolerance, isFinalStep, nextStepEnd)
         };
     }
@@ -1749,7 +1759,13 @@ public sealed class NavigationMoveExecutor
             {
                 landContactTimestamp = 0;
 
-                if (horizSq <= 0.25f * 0.25f)
+                if (TryGetWalkDiveSurfaceFloorY(currentPos, target, out var diveSurfaceY))
+                    target.Y = MathF.Max(target.Y, diveSurfaceY);
+                else if (IsWaterSurfacePoint(target))
+                {
+                    // SwimSurface is Unlandable for flying mounts; do not push downward into the water barrier.
+                }
+                else if (horizSq <= 0.25f * 0.25f)
                     target = new(currentPos.X, target.Y - LAND_DESCEND_OFFSET, currentPos.Z);
                 else if (horizSq <= 1f)
                     target.Y -= LAND_DESCEND_OFFSET;
@@ -1759,6 +1775,79 @@ public sealed class NavigationMoveExecutor
             landContactTimestamp = 0;
 
         return target;
+    }
+
+    private bool TryGetWalkDiveSurfaceFloorY
+    (
+        Vector3   currentPos,
+        Vector3   targetPos,
+        out float surfaceY
+    )
+    {
+        surfaceY = float.NaN;
+
+        if (dataStore.Current?.Ground?.DiveLayer is not { HasDiveZones: true } diveLayer ||
+            diveLayer.IsUnderwater(targetPos))
+            return false;
+
+        var clamped = false;
+
+        if (diveLayer.TryGetDiveSurfaceY(currentPos.X, currentPos.Z, out var curSurfaceY) &&
+            targetPos.Y <= curSurfaceY)
+        {
+            surfaceY = curSurfaceY;
+            clamped  = true;
+        }
+
+        if (diveLayer.TryGetDiveSurfaceY(targetPos.X, targetPos.Z, out var endSurfaceY) &&
+            targetPos.Y <= endSurfaceY)
+        {
+            surfaceY = clamped ? MathF.Max(surfaceY, endSurfaceY) : endSurfaceY;
+            clamped  = true;
+        }
+
+        return clamped;
+    }
+
+    private bool IsWaterSurfacePoint
+    (
+        Vector3 point
+    )
+    {
+        if (dataStore.Current?.Ground is not { } ground)
+            return false;
+
+        if (ground.DiveLayer.HasDiveZones &&
+            !ground.DiveLayer.IsUnderwater(point) &&
+            ground.DiveLayer.TryGetDiveSurfaceY(point.X, point.Z, out var surfY) &&
+            MathF.Abs(point.Y - surfY) <= 1.75f)
+            return true;
+
+        var query = new DtNavMeshQuery(ground.Mesh);
+        var status = query.FindNearestPoly
+        (
+            point.ToRecast(),
+            new(0.5f, 1.5f, 0.5f),
+            GroundAndWaterFilter,
+            out var polyRef,
+            out var nearestPt,
+            out _
+        );
+
+        if (status.Failed() ||
+            polyRef == 0)
+            return false;
+
+        ground.Mesh.GetTileAndPolyByRefUnsafe(polyRef, out _, out var poly);
+
+        if ((poly.flags & (int)NavmeshPolyFlags.Water) == 0)
+            return false;
+
+        var nearest = nearestPt.ToSystem();
+        var dx      = nearest.X - point.X;
+        var dz      = nearest.Z - point.Z;
+        return (dx * dx) + (dz * dz) <= 0.5f * 0.5f &&
+               MathF.Abs(nearest.Y - point.Y) <= 1.5f;
     }
 
     private void CheckStuckAndRepath

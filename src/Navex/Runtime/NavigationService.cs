@@ -354,8 +354,14 @@ public sealed class NavigationService : IDisposable
     (
         FlightQueryRequest request,
         CancellationToken  cancel = default
-    ) =>
-        RunQueryAsync
+    )
+    {
+        var isPlayerDiving = worldState  != null &&
+                             gameControl != null &&
+                             Vector3.DistanceSquared(request.Start, worldState.ReferencePosition) <= 4f &&
+                             gameControl.IsDiving();
+
+        return RunQueryAsync
         (
             (data, token) =>
             {
@@ -365,9 +371,10 @@ public sealed class NavigationService : IDisposable
                 var resolvedRequest = request;
 
                 if (resolvedRequest.SurfaceFloor == null                             &&
+                    !isPlayerDiving                                                  &&
                     data.Ground?.DiveLayer is { HasDiveZones: true } diveLayer       &&
-                    !diveLayer.IsAtOrBelowDiveSurface(resolvedRequest.Start)         &&
-                    !diveLayer.IsAtOrBelowDiveSurface(resolvedRequest.Destination))
+                    !diveLayer.IsUnderwater(resolvedRequest.Start)                   &&
+                    !diveLayer.IsUnderwater(resolvedRequest.Destination))
                     resolvedRequest = resolvedRequest with
                     {
                         SurfaceFloor = diveLayer
@@ -377,6 +384,7 @@ public sealed class NavigationService : IDisposable
             },
             cancel
         );
+    }
 
     public Task<NavigationPath> PlanHybridAsync
     (

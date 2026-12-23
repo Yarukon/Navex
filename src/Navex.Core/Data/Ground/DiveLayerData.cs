@@ -77,8 +77,7 @@ public sealed class DiveLayerData
         }
 
         if (!float.IsNaN(entryY) &&
-            !float.IsNaN(exitY)  &&
-            entryY > exitY)
+            (float.IsNaN(exitY) || entryY > exitY))
         {
             surfaceY = entryY + SURFACE_FLIGHT_CLEARANCE;
             return true;
