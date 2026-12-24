@@ -26,7 +26,8 @@ internal static class DropDownLinkGenerator
 
     private const float DROP_DOWN_MIN_HEIGHT = 0.55f;
 
-    private const float DROP_DOWN_MAX_HEIGHT = 8.0f;
+    // Falls of more than about 10 m deal damage.
+    private const float DROP_DOWN_MAX_HEIGHT = 9.0f;
 
     private const float MIN_HORIZONTAL_SPEED = 1.0f;
 

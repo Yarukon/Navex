@@ -71,7 +71,7 @@ internal class Z1252蜃景幻界新月岛南征之章 : NavmeshCustomization
         OffMeshConnectionBuilder builder
     )
     {
-        // 大落差跳崖（超出自动跳崖 8m 上限）
+        // 大落差跳崖（超出自动跳崖 9m 上限）
         builder.AddOffMeshConnection(new(295.64f, 101.79f, 322.61f),          new(293.91f, 82.02f, 355.45f));
         builder.AddOffMeshConnection(new(307.39f, 102.88f, 311.06f),          new(339.73f, 69.75f, 321.51f));
         builder.AddOffMeshConnection(new(309.04f, 102.88f, 314.5f),           new(321.17f, 76.74f, 335.64f));
