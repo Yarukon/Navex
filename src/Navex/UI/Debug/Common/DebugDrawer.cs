@@ -267,6 +267,26 @@ public unsafe class DebugDrawer : IDisposable
     ) => DrawWorldCylinder
         ((aabb.Min + aabb.Max) * 0.5f, (aabb.Max - aabb.Min) * 0.5f, color, thickness);
 
+    public void DrawWorldCircleXZ
+    (
+        Vector3 center,
+        float   radius,
+        uint    color,
+        int     thickness = 1
+    )
+    {
+        var numSegments = Math.Max(32, CalculateCircleSegments(radius, 360.Degrees(), 0.02f));
+        var prev        = center + new Vector3(radius, 0f, 0f);
+
+        for (var i = 1; i <= numSegments; ++i)
+        {
+            var angle = i * (2f * MathF.PI / numSegments);
+            var curr  = center + new Vector3(MathF.Cos(angle) * radius, 0f, MathF.Sin(angle) * radius);
+            DrawWorldLine(prev, curr, color, thickness);
+            prev = curr;
+        }
+    }
+
     public void DrawWorldSphere
     (
         Vector3 center,
@@ -275,7 +295,7 @@ public unsafe class DebugDrawer : IDisposable
         int     thickness = 1
     )
     {
-        var numSegments = CalculateCircleSegments(radius, 360.Degrees(), 0.1f);
+        var numSegments = Math.Max(32, CalculateCircleSegments(radius, 360.Degrees(), 0.02f));
         var prev1       = center + new Vector3(0,      0,      radius);
         var prev2       = center + new Vector3(0,      radius, 0);
         var prev3       = center + new Vector3(radius, 0,      0);

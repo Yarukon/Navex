@@ -6,6 +6,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using Navex.Core.Data;
+using Navex.Core.World;
 using Navex.Game;
 using Navex.Hosting;
 using Navex.Integration;
@@ -85,6 +86,8 @@ internal sealed partial class DebugWindow : Window, IDisposable
     private float flightHorizontalDistance = 120f;
     private float flightVerticalDistance   = 45f;
 
+    private bool showWalkColliderOverlay;
+
     private NavCacheSummary cachedSummary;
     private long            nextCacheRefreshTick;
     private string          cacheStatusMessage = string.Empty;
@@ -106,6 +109,7 @@ internal sealed partial class DebugWindow : Window, IDisposable
         showLogicalLinksOverlay  ||
         showFlightNodesOverlay   ||
         showFlightPortalsOverlay ||
+        showWalkColliderOverlay  ||
         Volatile.Read(ref sandboxPreview) != null;
 
     public DebugWindow
@@ -189,8 +193,69 @@ internal sealed partial class DebugWindow : Window, IDisposable
             showFlightPortalsOverlay)
             flightVisualizer?.DrawOverlay(showFlightNodesOverlay, showFlightPortalsOverlay, flightHorizontalDistance, flightVerticalDistance);
 
+        if (showWalkColliderOverlay)
+            DrawWalkColliderOverlay();
+
         DrawSandboxPreviewOverlay();
         debugGameCollision.DrawVisualizers();
+    }
+
+    private void DrawWalkColliderOverlay()
+    {
+        var footPos = worldState.LocalPlayer?.Position ?? worldState.ReferencePosition;
+        var radius  = WorldCharacterPhysics.COLLISION_SPHERE_RADIUS;
+        var centerY = WorldCharacterPhysics.COLLISION_SPHERE_CENTER_Y;
+        var climbY  = WorldCharacterPhysics.MAX_CLIMB_HEIGHT;
+        var headY   = WorldCharacterPhysics.CHARACTER_HEIGHT;
+
+        var footDrawPos  = new Vector3(footPos.X, footPos.Y + 0.02f,   footPos.Z);
+        var climbPos     = new Vector3(footPos.X, footPos.Y + climbY,  footPos.Z);
+        var sphereCenter = new Vector3(footPos.X, footPos.Y + centerY, footPos.Z);
+        var headPos      = new Vector3(footPos.X, footPos.Y + headY,   footPos.Z);
+
+        const uint colSphereMain = 0xF02EC7FF;
+        const uint colSphereSub  = 0x992EC7FF;
+        const uint colFootprint  = 0xE0FFFFFF;
+        const uint colClimbRing  = 0xB066EE77;
+        const uint colGuide      = 0x66FFFFFF;
+        const uint colAxis       = 0x88FFFFFF;
+
+        debugDrawer.DrawWorldSphere(sphereCenter, radius, colSphereMain, 2);
+
+        const float sin45 = 0.70710678f;
+        var         latOffset = radius * sin45;
+        var         latRadius = radius * sin45;
+        debugDrawer.DrawWorldCircleXZ(sphereCenter + new Vector3(0f, latOffset,  0f), latRadius, colSphereSub, 1);
+        debugDrawer.DrawWorldCircleXZ(sphereCenter + new Vector3(0f, -latOffset, 0f), latRadius, colSphereSub, 1);
+
+        var numSegments = Math.Max(32, DebugDrawer.CalculateCircleSegments(radius, new(2f * MathF.PI), 0.02f));
+        var prevDiagA   = sphereCenter + new Vector3(0f, radius, 0f);
+        var prevDiagB   = prevDiagA;
+
+        for (var i = 1; i <= numSegments; ++i)
+        {
+            var angle = i * (2f * MathF.PI / numSegments);
+            var cosA  = MathF.Cos(angle);
+            var sinA  = MathF.Sin(angle);
+            var currA = sphereCenter + new Vector3(sinA * latRadius, cosA * radius,  sinA * latRadius);
+            var currB = sphereCenter + new Vector3(sinA * latRadius, cosA * radius, -sinA * latRadius);
+            debugDrawer.DrawWorldLine(prevDiagA, currA, colSphereSub, 1);
+            debugDrawer.DrawWorldLine(prevDiagB, currB, colSphereSub, 1);
+            prevDiagA = currA;
+            prevDiagB = currB;
+        }
+
+        debugDrawer.DrawWorldCircleXZ(footDrawPos, radius, colFootprint, 2);
+        debugDrawer.DrawWorldCircleXZ(climbPos,    radius, colClimbRing, 1);
+
+        debugDrawer.DrawWorldLine(footDrawPos + new Vector3( radius, 0f, 0f), sphereCenter + new Vector3( radius, 0f, 0f), colGuide, 1);
+        debugDrawer.DrawWorldLine(footDrawPos + new Vector3(-radius, 0f, 0f), sphereCenter + new Vector3(-radius, 0f, 0f), colGuide, 1);
+        debugDrawer.DrawWorldLine(footDrawPos + new Vector3(0f, 0f,  radius), sphereCenter + new Vector3(0f, 0f,  radius), colGuide, 1);
+        debugDrawer.DrawWorldLine(footDrawPos + new Vector3(0f, 0f, -radius), sphereCenter + new Vector3(0f, 0f, -radius), colGuide, 1);
+
+        debugDrawer.DrawWorldLine(footDrawPos, headPos, colAxis, 1);
+        debugDrawer.DrawWorldPointFilled(footDrawPos,  3.0f, colFootprint);
+        debugDrawer.DrawWorldPointFilled(sphereCenter, 3.5f, colSphereMain);
     }
 
     public override void Draw()
@@ -369,6 +434,10 @@ internal sealed partial class DebugWindow : Window, IDisposable
         NavexTheme.DrawLayerToggleChip("ql_fnodes", "飞行高层节点", ref showFlightNodesOverlay);
         ImGui.SameLine(0f, 4f * scale);
         NavexTheme.DrawLayerToggleChip("ql_fportals", "飞行门户连线", ref showFlightPortalsOverlay);
+        ImGui.SameLine(0f, 4f * scale);
+        NavexTheme.DrawLayerToggleChip("ql_walk_collider", "步行碰撞体", ref showWalkColliderOverlay);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("显示步行移动碰撞球（球心 Y+1.01m、半径 0.50m、球底 Y+0.51m 可直爬高度、球顶 Y+1.51m）及脚底投影环");
 
         var drawerText = "图层参数";
         var clearText  = "关闭全部图层";
@@ -395,6 +464,7 @@ internal sealed partial class DebugWindow : Window, IDisposable
             showLogicalLinksOverlay  = false;
             showFlightNodesOverlay   = false;
             showFlightPortalsOverlay = false;
+            showWalkColliderOverlay  = false;
         }
 
         ImGui.EndGroup();
