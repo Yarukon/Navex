@@ -1121,6 +1121,183 @@ public sealed class NavigationEngineTests
     }
 
     [Fact]
+    public void GroundNavBuilderKeepsNarrowWalkableRampBetweenLowRisingBanksConnected()
+    {
+        const ulong mat   = 0x7004UL;
+        var         flags = CollisionMaterial.GetFlags(mat);
+        var         opts = new Navex.Core.Build.Abstractions.GroundBuildOptions
+        {
+            GenerateDropDownLinks   = false,
+            GenerateUpwardJumpLinks = false
+        };
+
+        // 1. Narrow 0.75m-wide 40-deg walkable chute climbing +3.4m (X: 0..4), flanked by 58-deg rising rock banks
+        //    that slope gently outward (+0.25m..+0.60m, clearing the character's 0.50m collision sphere centered at +1.01m),
+        //    reproducing the Shaaloani rocky mesa SE chute.
+        var chuteScene = new BuildScene();
+        chuteScene.Meshes.Add("lower", CreateQuadMesh(MeshType.Terrain, -6f, 0f, -4f, 4f, 0f, mat));
+        chuteScene.Meshes.Add("upper", CreateQuadMesh(MeshType.Terrain, 4f, 10f, -4f, 4f, 3.36f, mat));
+        chuteScene.Meshes.Add("chute", CreateChuteWithBanksMesh(0f, 4f, 0f, 3.36f, halfWidth: 0.38f, bankWidth: 0.75f, bankRise: 1.05f, mat, flags));
+
+        var chuteData = new GroundNavBuilder().Build("test-narrow-chute-soft-banks", chuteScene, opts);
+
+        try
+        {
+            var path = new GroundPlanner().Plan(chuteData, LogicalLinkSet.Empty, new(new(-3f, 0.2f, 0f), new(7f, 3.56f, 0f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.NotEmpty(path.Steps);
+        }
+        finally
+        {
+            chuteData.Release();
+        }
+
+        // 2. Narrow 0.50m-wide walkable rock cut flanked by 2-cell (0.50m) ~62-deg rock risers (+0.95m)
+        //    terminating onto wide walkable upper terraces (reproducing the Shaaloani rocky mesa West Slope pinch,
+        //    where step 1 stays within walkableClimb, step 2 exceeds 0.75m bottom clearance, and step 3..4 form an
+        //    interior walkable plateau while the 0.50m collision sphere remains clear).
+        var terraceBankScene = new BuildScene();
+        terraceBankScene.Meshes.Add("lower", CreateQuadMesh(MeshType.Terrain, -6f, 0f, -4f, 4f, 0f, mat));
+        terraceBankScene.Meshes.Add("upper", CreateQuadMesh(MeshType.Terrain, 4f, 10f, -4f, 4f, 0f, mat));
+        terraceBankScene.Meshes.Add("chute", CreateChuteWithTerraceBanksMesh(0f, 4f, 0f, 0f, halfWidth: 0.25f, bankWidth: 0.50f, bankRise: 0.95f, terraceWidth: 2.00f, mat, flags));
+
+        var terraceBankData = new GroundNavBuilder().Build("test-narrow-chute-terrace-banks", terraceBankScene, opts);
+
+        try
+        {
+            var path = new GroundPlanner().Plan(terraceBankData, LogicalLinkSet.Empty, new(new(-3f, 0.2f, 0f), new(7f, 0.2f, 0f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.NotEmpty(path.Steps);
+            Assert.All(path.Steps, step => Assert.True(MathF.Abs(step.End.Z) < 0.6f, $"Expected direct path through rock cut, got Z={step.End.Z:F2}"));
+        }
+        finally
+        {
+            terraceBankData.Release();
+        }
+
+        // 3. Same 0.75m-wide ramp flanked by tall vertical walls (width 0.75m < 1.00m sphere diameter) must stay blocked.
+        var walledScene = new BuildScene();
+        walledScene.Meshes.Add("lower", CreateQuadMesh(MeshType.Terrain, -6f, 0f, -4f, 4f, 0f, mat));
+        walledScene.Meshes.Add("upper", CreateQuadMesh(MeshType.Terrain, 4f, 10f, -4f, 4f, 3.36f, mat));
+        walledScene.Meshes.Add("ramp", CreateRampMesh(MeshType.Terrain, 0f, 4f, -0.38f, 0.38f, 0f, 3.36f, mat));
+        walledScene.Meshes.Add("wall-n", CreateBoxMesh(MeshType.FileMesh, new(0f, -0.5f, -3f), new(4f, 6f, -0.38f), mat));
+        walledScene.Meshes.Add("wall-s", CreateBoxMesh(MeshType.FileMesh, new(0f, -0.5f, 0.38f), new(4f, 6f, 3f), mat));
+
+        var walledData = new GroundNavBuilder().Build("test-narrow-chute-tall-walls", walledScene, opts);
+
+        try
+        {
+            var path = new GroundPlanner().Plan(walledData, LogicalLinkSet.Empty, new(new(-3f, 0.2f, 0f), new(7f, 3.56f, 0f)));
+            Assert.NotEqual(PathfindStatus.Complete, path.Status);
+        }
+        finally
+        {
+            walledData.Release();
+        }
+
+        static Mesh CreateChuteWithBanksMesh(float x0, float x1, float y0, float y1, float halfWidth, float bankWidth, float bankRise, ulong material, PrimitiveFlags primFlags)
+        {
+            var zOut = halfWidth + bankWidth;
+            var part = new MeshPart
+            {
+                Vertices =
+                [
+                    // Chute floor (40-deg walkable)
+                    new(x0, y0, -halfWidth), // 0
+                    new(x1, y1, -halfWidth), // 1
+                    new(x1, y1,  halfWidth), // 2
+                    new(x0, y0,  halfWidth), // 3
+                    // North rising bank (~58-deg)
+                    new(x0, y0 + bankRise, -zOut), // 4
+                    new(x1, y1 + bankRise, -zOut), // 5
+                    // South rising bank (~58-deg)
+                    new(x0, y0 + bankRise,  zOut), // 6
+                    new(x1, y1 + bankRise,  zOut)  // 7
+                ],
+                Primitives =
+                [
+                    // Chute walkable quad (+Y normal)
+                    new(0, 2, 1, primFlags, material),
+                    new(0, 3, 2, primFlags, material),
+                    // North bank sloping up toward -Z (+Z, +Y normal)
+                    new(4, 1, 5, primFlags, material),
+                    new(4, 0, 1, primFlags, material),
+                    // South bank sloping up toward +Z (-Z, +Y normal)
+                    new(3, 7, 2, primFlags, material),
+                    new(3, 6, 7, primFlags, material)
+                ],
+                LocalBounds = new(new(x0, y0, -zOut), new(x1, y1 + bankRise, zOut))
+            };
+            var mesh = new Mesh
+            {
+                MeshType    = MeshType.Terrain,
+                LocalBounds = part.LocalBounds
+            };
+            mesh.Parts.Add(part);
+            mesh.Instances.Add(new(12, Matrix4x3.Identity, part.LocalBounds, material, PrimitiveFlags.None, PrimitiveFlags.None));
+            return mesh;
+        }
+
+        static Mesh CreateChuteWithTerraceBanksMesh(float x0, float x1, float y0, float y1, float halfWidth, float bankWidth, float bankRise, float terraceWidth, ulong material, PrimitiveFlags primFlags)
+        {
+            var zBank    = halfWidth + bankWidth;
+            var zTerrace = zBank + terraceWidth;
+            var tx0      = x0 - 1f;
+            var tx1      = x1 + 1f;
+            var part = new MeshPart
+            {
+                Vertices =
+                [
+                    // Chute floor
+                    new(x0, y0, -halfWidth), // 0
+                    new(x1, y1, -halfWidth), // 1
+                    new(x1, y1,  halfWidth), // 2
+                    new(x0, y0,  halfWidth), // 3
+                    // North 2-cell steep bank (~62-deg) + extended wide walkable terrace
+                    new(x0,  y0 + bankRise, -zBank),    // 4
+                    new(x1,  y1 + bankRise, -zBank),    // 5
+                    new(tx0, y0 + bankRise, -zBank),    // 6
+                    new(tx1, y1 + bankRise, -zBank),    // 7
+                    new(tx0, y0 + bankRise, -zTerrace), // 8
+                    new(tx1, y1 + bankRise, -zTerrace), // 9
+                    // South 2-cell steep bank (~62-deg) + extended wide walkable terrace
+                    new(x0,  y0 + bankRise,  zBank),    // 10
+                    new(x1,  y1 + bankRise,  zBank),    // 11
+                    new(tx0, y0 + bankRise,  zBank),    // 12
+                    new(tx1, y1 + bankRise,  zBank),    // 13
+                    new(tx0, y0 + bankRise,  zTerrace), // 14
+                    new(tx1, y1 + bankRise,  zTerrace)  // 15
+                ],
+                Primitives =
+                [
+                    // Chute walkable quad (+Y normal)
+                    new(0, 2, 1, primFlags, material),
+                    new(0, 3, 2, primFlags, material),
+                    // North bank + terrace (+Y normal)
+                    new(4, 1, 5, primFlags, material),
+                    new(4, 0, 1, primFlags, material),
+                    new(8, 7, 9, primFlags, material),
+                    new(8, 6, 7, primFlags, material),
+                    // South bank + terrace (+Y normal)
+                    new(3, 11, 2, primFlags, material),
+                    new(3, 10, 11, primFlags, material),
+                    new(12, 15, 13, primFlags, material),
+                    new(12, 14, 15, primFlags, material)
+                ],
+                LocalBounds = new(new(tx0, y0, -zTerrace), new(tx1, y1 + bankRise, zTerrace))
+            };
+            var mesh = new Mesh
+            {
+                MeshType    = MeshType.Terrain,
+                LocalBounds = part.LocalBounds
+            };
+            mesh.Parts.Add(part);
+            mesh.Instances.Add(new(13, Matrix4x3.Identity, part.LocalBounds, material, PrimitiveFlags.None, PrimitiveFlags.None));
+            return mesh;
+        }
+    }
+
+    [Fact]
     public void GroundNavBuilderGeneratesSafeDropDownShortcutLink()
     {
         var options = new Navex.Core.Build.Abstractions.GroundBuildOptions
