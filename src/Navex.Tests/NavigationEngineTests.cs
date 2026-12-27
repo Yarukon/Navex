@@ -1024,6 +1024,103 @@ public sealed class NavigationEngineTests
     }
 
     [Fact]
+    public void GroundNavBuilderBlocksStandaloneLowSteepRimPromotion()
+    {
+        const ulong mat   = 0x7006UL;
+        var         flags = CollisionMaterial.GetFlags(mat);
+        var         opts = new Navex.Core.Build.Abstractions.GroundBuildOptions
+        {
+            GenerateDropDownLinks   = false,
+            GenerateUpwardJumpLinks = false
+        };
+
+        // 1. Low protruding 70-deg steep ridge (+0.40m <= MAX_CLIMB_HEIGHT) with no walkable top platform
+        //    (reproducing protruding low barrel rims / broken well lips such as x6f1_a1_bar05.pcb).
+        var lowRimScene = new BuildScene();
+        lowRimScene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, -8f, 8f, -8f, 8f, 0f, mat));
+        lowRimScene.Meshes.Add("low-steep-rim", CreateSteepRidgeMesh(-0.15f, 0.15f, -4f, 4f, 0f, 0.40f, mat, flags));
+
+        var lowRimData = new GroundNavBuilder().Build("test-low-steep-rim", lowRimScene, opts);
+
+        try
+        {
+            var query   = new GroundSpatialQuery();
+            var planner = new GroundPlanner();
+
+            Assert.False(query.IsPointOnMesh(lowRimData, new(0f, 0.40f, 0f), halfExtentY: 0.6f));
+
+            var path = planner.Plan(lowRimData, LogicalLinkSet.Empty, new(new(-3f, 0.2f, 0f), new(3f, 0.2f, 0f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Contains(path.Steps, step => MathF.Abs(step.End.Z) >= 3.8f);
+        }
+        finally
+        {
+            lowRimData.Release();
+        }
+
+        // 2. Multi-cell 63.4-deg steep ridge (+0.00m -> +0.85m -> +0.00m over 0.85m width) must not chain-promote
+        //    adjacent WALL_ABOVE_GROUND_AREA cells upward or leave a walkable pocket on the steep flanks.
+        var chainedRimScene = new BuildScene();
+        chainedRimScene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, -8f, 8f, -8f, 8f, 0f, mat));
+        chainedRimScene.Meshes.Add("chained-steep-rim", CreateSteepRidgeMesh(-0.42f, 0.42f, -4f, 4f, 0f, 0.85f, mat, flags));
+
+        var chainedRimData = new GroundNavBuilder().Build("test-chained-steep-rim", chainedRimScene, opts);
+
+        try
+        {
+            var query   = new GroundSpatialQuery();
+            var planner = new GroundPlanner();
+
+            Assert.False(query.IsPointOnMesh(chainedRimData, new(0f,    0.5f, 0f), halfExtentY: 0.8f));
+            Assert.False(query.IsPointOnMesh(chainedRimData, new(0.25f, 0.4f, 0f), halfExtentY: 0.8f));
+            Assert.False(query.IsPointOnMesh(chainedRimData, new(-0.25f, 0.4f, 0f), halfExtentY: 0.8f));
+
+            var path = planner.Plan(chainedRimData, LogicalLinkSet.Empty, new(new(-3f, 0.2f, 0f), new(3f, 0.2f, 0f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Contains(path.Steps, step => MathF.Abs(step.End.Z) >= 3.8f);
+        }
+        finally
+        {
+            chainedRimData.Release();
+        }
+
+        static Mesh CreateSteepRidgeMesh(float minX, float maxX, float minZ, float maxZ, float baseY, float crestY, ulong material, PrimitiveFlags primFlags)
+        {
+            var midX = (minX + maxX) * 0.5f;
+            var part = new MeshPart
+            {
+                Vertices =
+                [
+                    new(minX, baseY,  minZ), // 0
+                    new(minX, baseY,  maxZ), // 1
+                    new(midX, crestY, minZ), // 2
+                    new(midX, crestY, maxZ), // 3
+                    new(maxX, baseY,  minZ), // 4
+                    new(maxX, baseY,  maxZ)  // 5
+                ],
+                Primitives =
+                [
+                    // Left steep face (+Y/+X-tilted outward normal: (-X, +Y))
+                    new(0, 1, 3, primFlags, material),
+                    new(0, 3, 2, primFlags, material),
+                    // Right steep face (+X, +Y outward normal)
+                    new(2, 3, 5, primFlags, material),
+                    new(2, 5, 4, primFlags, material)
+                ],
+                LocalBounds = new(new(minX, baseY, minZ), new(maxX, crestY, maxZ))
+            };
+            var mesh = new Mesh
+            {
+                MeshType    = MeshType.FileMesh,
+                LocalBounds = part.LocalBounds
+            };
+            mesh.Parts.Add(part);
+            mesh.Instances.Add(new(11, Matrix4x3.Identity, part.LocalBounds, material, PrimitiveFlags.None, PrimitiveFlags.None));
+            return mesh;
+        }
+    }
+
+    [Fact]
     public void GroundNavBuilderGeneratesSafeDropDownShortcutLink()
     {
         var options = new Navex.Core.Build.Abstractions.GroundBuildOptions

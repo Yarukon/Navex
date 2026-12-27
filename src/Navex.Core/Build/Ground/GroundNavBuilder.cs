@@ -1504,6 +1504,9 @@ public sealed class GroundNavBuilder : IGroundBuilder
         var spans = heightfield.spans;
         var pool  = heightfield.spanPool;
 
+        List<(int X, int Z, uint SpanIndex)>? wallAboveSpans = null;
+
+        // Pass 1：先过滤普通可行走面与齐平陡边（GROUND_WITH_WALL_AREA），保留 WALL_ABOVE_GROUND_AREA 留待第二遍
         for (var z = 0; z < zSize; ++z)
         {
             var rowBase = z * xSize;
@@ -1516,100 +1519,196 @@ public sealed class GroundNavBuilder : IGroundBuilder
                 if (span.area is RcRecast.RC_NULL_AREA or GroundRasterizer.FORCE_WALKABLE_AREA)
                     continue;
 
-                var isWallFlush = span.area == GroundRasterizer.GROUND_WITH_WALL_AREA;
-                var isWallAbove = span.area == GroundRasterizer.WALL_ABOVE_GROUND_AREA;
-                var isWallAny   = isWallFlush || isWallAbove;
-                var floor       = span.smax;
-                var ceiling = span.next != 0 ?
-                                  pool.Span(span.next).smin :
-                                  RcRecast.RC_SPAN_MAX_HEIGHT;
-
-                var lowestNeighborFloorDifference   = RcRecast.RC_SPAN_MAX_HEIGHT;
-                var lowestTraversableNeighborFloor  = floor;
-                var highestTraversableNeighborFloor = floor;
-
-                for (var direction = 0; direction < 4; ++direction)
+                if (span.area == GroundRasterizer.WALL_ABOVE_GROUND_AREA)
                 {
-                    var neighborX = x + direction switch
-                    {
-                        0 => -1,
-                        2 => 1,
-                        _ => 0
-                    };
-                    var neighborZ = z + direction switch
-                    {
-                        1 => 1,
-                        3 => -1,
-                        _ => 0
-                    };
-
-                    if (neighborX < 0      ||
-                        neighborZ < 0      ||
-                        neighborX >= xSize ||
-                        neighborZ >= zSize)
-                    {
-                        lowestNeighborFloorDifference = -walkableClimb - 1;
-                        break;
-                    }
-
-                    var neighborSpanIndex = spans[neighborX + (neighborZ * xSize)];
-                    var neighborCeiling = neighborSpanIndex != 0 ?
-                                              pool.Span(neighborSpanIndex).smin :
-                                              RcRecast.RC_SPAN_MAX_HEIGHT;
-
-                    if (Math.Min(ceiling, neighborCeiling) - floor >= walkableHeight)
-                    {
-                        lowestNeighborFloorDifference = -walkableClimb - 1;
-                        break;
-                    }
-
-                    for (; neighborSpanIndex != 0; neighborSpanIndex = pool.Span(neighborSpanIndex).next)
-                    {
-                        ref var neighborSpan  = ref pool.Span(neighborSpanIndex);
-                        var     neighborFloor = neighborSpan.smax;
-
-                        if (neighborFloor >= ceiling)
-                            break;
-
-                        neighborCeiling = neighborSpan.next != 0 ?
-                                              pool.Span(neighborSpan.next).smin :
-                                              RcRecast.RC_SPAN_MAX_HEIGHT;
-
-                        if (Math.Min(ceiling, neighborCeiling) - Math.Max(floor, neighborFloor) < walkableHeight)
-                            continue;
-
-                        var neighborFloorDifference = neighborFloor - floor;
-                        lowestNeighborFloorDifference = Math.Min(lowestNeighborFloorDifference, neighborFloorDifference);
-
-                        if (Math.Abs(neighborFloorDifference) <= walkableClimb)
-                        {
-                            lowestTraversableNeighborFloor  = Math.Min(lowestTraversableNeighborFloor, neighborFloor);
-                            highestTraversableNeighborFloor = Math.Max(highestTraversableNeighborFloor, neighborFloor);
-                        }
-                        else if (neighborFloorDifference < -walkableClimb)
-                            break;
-                    }
-
-                    if (lowestNeighborFloorDifference < -walkableClimb)
-                        break;
+                    wallAboveSpans ??= [];
+                    wallAboveSpans.Add((x, z, spanIndex));
+                    continue;
                 }
 
+                var isWallFlush = span.area == GroundRasterizer.GROUND_WITH_WALL_AREA;
+                EvaluateLedgeNeighbors
+                (
+                    x,
+                    z,
+                    spanIndex,
+                    xSize,
+                    zSize,
+                    walkableHeight,
+                    walkableClimb,
+                    spans,
+                    pool,
+                    checkWalkableTopNeighbor: false,
+                    out var lowestNeighborFloorDifference,
+                    out var lowestTraversableNeighborFloor,
+                    out var highestTraversableNeighborFloor,
+                    out _
+                );
+
+                var floor         = span.smax;
                 var lowerStep     = floor - lowestTraversableNeighborFloor;
                 var upperStep     = highestTraversableNeighborFloor - floor;
-                var isSmoothSlope = !isWallAny &&
+                var isSmoothSlope = !isWallFlush &&
                                     lowerStep <= maxSmoothSlopeStep &&
                                     upperStep <= maxSmoothSlopeStep;
-                var isStepOntoGentleRamp = !isWallAbove &&
-                                           Math.Min(lowerStep, upperStep) <= maxGentleRampStep;
+                var isStepOntoGentleRamp = Math.Min(lowerStep, upperStep) <= maxGentleRampStep;
 
                 if (lowestNeighborFloorDifference < -walkableClimb ||
                     (highestTraversableNeighborFloor - lowestTraversableNeighborFloor > walkableClimb &&
                      !isSmoothSlope &&
                      !isStepOntoGentleRamp))
                     span.area = RcRecast.RC_NULL_AREA;
-                else if (isWallAny)
+                else if (isWallFlush)
                     span.area = (int)NavmeshArea.Ground;
             }
+        }
+
+        if (wallAboveSpans is not { Count: > 0 })
+            return;
+
+        // Pass 2：高出底面的陡墙（WALL_ABOVE_GROUND_AREA）仅当它紧贴相邻有效可行走顶面（例如可跨越台阶立面）时才保留；
+        // 独立突起的矮陡障碍/桶沿/石棱没有邻接高处可行走地面支撑，直接标为不可行走，且禁止陡墙之间链式爬升。
+        List<uint>? promotedWallAbove = null;
+
+        for (var i = 0; i < wallAboveSpans.Count; ++i)
+        {
+            var (x, z, spanIndex) = wallAboveSpans[i];
+            ref var span = ref pool.Span(spanIndex);
+
+            EvaluateLedgeNeighbors
+            (
+                x,
+                z,
+                spanIndex,
+                xSize,
+                zSize,
+                walkableHeight,
+                walkableClimb,
+                spans,
+                pool,
+                checkWalkableTopNeighbor: true,
+                out var lowestNeighborFloorDifference,
+                out var lowestTraversableNeighborFloor,
+                out var highestTraversableNeighborFloor,
+                out var hasWalkableTopNeighbor
+            );
+
+            if (!hasWalkableTopNeighbor ||
+                lowestNeighborFloorDifference < -walkableClimb ||
+                highestTraversableNeighborFloor - lowestTraversableNeighborFloor > walkableClimb)
+                span.area = RcRecast.RC_NULL_AREA;
+            else
+            {
+                promotedWallAbove ??= [];
+                promotedWallAbove.Add(spanIndex);
+            }
+        }
+
+        if (promotedWallAbove != null)
+        {
+            for (var i = 0; i < promotedWallAbove.Count; ++i)
+                pool.Span(promotedWallAbove[i]).area = (int)NavmeshArea.Ground;
+        }
+    }
+
+    private static void EvaluateLedgeNeighbors
+    (
+        int        x,
+        int        z,
+        uint       spanIndex,
+        int        xSize,
+        int        zSize,
+        int        walkableHeight,
+        int        walkableClimb,
+        uint[]     spans,
+        RcSpanPool pool,
+        bool       checkWalkableTopNeighbor,
+        out int    lowestNeighborFloorDifference,
+        out int    lowestTraversableNeighborFloor,
+        out int    highestTraversableNeighborFloor,
+        out bool   hasWalkableTopNeighbor
+    )
+    {
+        ref readonly var span = ref pool.Span(spanIndex);
+        var              floor = span.smax;
+        var ceiling = span.next != 0 ?
+                          pool.Span(span.next).smin :
+                          RcRecast.RC_SPAN_MAX_HEIGHT;
+
+        lowestNeighborFloorDifference   = RcRecast.RC_SPAN_MAX_HEIGHT;
+        lowestTraversableNeighborFloor  = floor;
+        highestTraversableNeighborFloor = floor;
+        hasWalkableTopNeighbor          = false;
+
+        for (var direction = 0; direction < 4; ++direction)
+        {
+            var neighborX = x + direction switch
+            {
+                0 => -1,
+                2 => 1,
+                _ => 0
+            };
+            var neighborZ = z + direction switch
+            {
+                1 => 1,
+                3 => -1,
+                _ => 0
+            };
+
+            if (neighborX < 0      ||
+                neighborZ < 0      ||
+                neighborX >= xSize ||
+                neighborZ >= zSize)
+            {
+                lowestNeighborFloorDifference = -walkableClimb - 1;
+                break;
+            }
+
+            var neighborSpanIndex = spans[neighborX + (neighborZ * xSize)];
+            var neighborCeiling = neighborSpanIndex != 0 ?
+                                      pool.Span(neighborSpanIndex).smin :
+                                      RcRecast.RC_SPAN_MAX_HEIGHT;
+
+            if (Math.Min(ceiling, neighborCeiling) - floor >= walkableHeight)
+            {
+                lowestNeighborFloorDifference = -walkableClimb - 1;
+                break;
+            }
+
+            for (; neighborSpanIndex != 0; neighborSpanIndex = pool.Span(neighborSpanIndex).next)
+            {
+                ref readonly var neighborSpan  = ref pool.Span(neighborSpanIndex);
+                var              neighborFloor = neighborSpan.smax;
+
+                if (neighborFloor >= ceiling)
+                    break;
+
+                neighborCeiling = neighborSpan.next != 0 ?
+                                      pool.Span(neighborSpan.next).smin :
+                                      RcRecast.RC_SPAN_MAX_HEIGHT;
+
+                if (Math.Min(ceiling, neighborCeiling) - Math.Max(floor, neighborFloor) < walkableHeight)
+                    continue;
+
+                var neighborFloorDifference = neighborFloor - floor;
+                lowestNeighborFloorDifference = Math.Min(lowestNeighborFloorDifference, neighborFloorDifference);
+
+                if (Math.Abs(neighborFloorDifference) <= walkableClimb)
+                {
+                    lowestTraversableNeighborFloor  = Math.Min(lowestTraversableNeighborFloor, neighborFloor);
+                    highestTraversableNeighborFloor = Math.Max(highestTraversableNeighborFloor, neighborFloor);
+
+                    if (checkWalkableTopNeighbor &&
+                        neighborFloor >= floor - 1 &&
+                        neighborSpan.area is (int)NavmeshArea.Ground or GroundRasterizer.FORCE_WALKABLE_AREA)
+                        hasWalkableTopNeighbor = true;
+                }
+                else if (neighborFloorDifference < -walkableClimb)
+                    break;
+            }
+
+            if (lowestNeighborFloorDifference < -walkableClimb)
+                break;
         }
     }
 }
