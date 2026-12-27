@@ -80,6 +80,91 @@ internal sealed partial class DebugWindow
         selectedPreviewStep = -1;
     }
 
+    private void DrawJumpPredictionOverlay()
+    {
+        if (moveExecutor.GetActiveJumpPrediction() is { } activeSnapshot)
+        {
+            jumpPredictionOverlay.Draw(activeSnapshot);
+            return;
+        }
+
+        // When paused, walking toward a jump, or previewing a sandbox path, evaluate live from player state.
+        var activePath = moveExecutor.GetActivePath();
+
+        if (activePath is { Steps.Count: > 0 })
+        {
+            var startIdx = Math.Clamp(moveExecutor.GetActiveStepIndex(), 0, activePath.Steps.Count - 1);
+
+            for (var i = startIdx; i < activePath.Steps.Count; ++i)
+            {
+                if (activePath.Steps[i].Action == NavigationActionKind.Jump)
+                {
+                    var snapshot = moveExecutor.BuildPreviewJumpPrediction
+                    (
+                        activePath.Steps[i],
+                        i,
+                        activePath.Steps,
+                        statusDetail: i == startIdx ? "已暂停 / 待执行当前跳跃" : $"预瞄后续跳跃 (第 #{i + 1:D2} 步)"
+                    );
+                    jumpPredictionOverlay.Draw(snapshot);
+                    return;
+                }
+            }
+        }
+
+        var preview = Volatile.Read(ref sandboxPreview);
+
+        if (preview is not { Path.Steps.Count: > 0 })
+            return;
+
+        var previewSteps = preview.Path.Steps;
+
+        if (selectedPreviewStep >= 0 &&
+            selectedPreviewStep < previewSteps.Count &&
+            previewSteps[selectedPreviewStep].Action == NavigationActionKind.Jump)
+        {
+            var selectedSnap = moveExecutor.BuildPreviewJumpPrediction
+            (
+                previewSteps[selectedPreviewStep],
+                selectedPreviewStep,
+                previewSteps,
+                statusDetail: $"沙盒选中步骤 #{selectedPreviewStep + 1:D2}"
+            );
+            jumpPredictionOverlay.Draw(selectedSnap);
+            return;
+        }
+
+        var playerPos = worldState.ReferencePosition;
+        var bestIdx   = -1;
+        var bestDist2 = float.PositiveInfinity;
+
+        for (var i = 0; i < previewSteps.Count; ++i)
+        {
+            if (previewSteps[i].Action != NavigationActionKind.Jump)
+                continue;
+
+            var d2 = Vector3.DistanceSquared(playerPos, previewSteps[i].Start);
+
+            if (d2 < bestDist2)
+            {
+                bestDist2 = d2;
+                bestIdx   = i;
+            }
+        }
+
+        if (bestIdx >= 0)
+        {
+            var nearestSnap = moveExecutor.BuildPreviewJumpPrediction
+            (
+                previewSteps[bestIdx],
+                bestIdx,
+                previewSteps,
+                statusDetail: $"沙盒预览最近跳跃 (第 #{bestIdx + 1:D2} 步)"
+            );
+            jumpPredictionOverlay.Draw(nearestSnap);
+        }
+    }
+
     private void DrawSandboxPreviewOverlay()
     {
         SyncSandboxSession();

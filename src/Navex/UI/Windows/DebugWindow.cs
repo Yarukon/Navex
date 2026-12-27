@@ -6,6 +6,7 @@ using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using Navex.Core.Data;
+using Navex.Core.Plan;
 using Navex.Core.World;
 using Navex.Game;
 using Navex.Hosting;
@@ -17,6 +18,7 @@ using Navex.UI.Debug.Common;
 using Navex.UI.Debug.Common.Components;
 using Navex.UI.Debug.Layout;
 using Navex.UI.Debug.Mesh;
+using Navex.UI.Views;
 using TerritoryType = Lumina.Excel.Sheets.TerritoryType;
 
 namespace Navex.UI.Windows;
@@ -44,8 +46,9 @@ internal sealed partial class DebugWindow : Window, IDisposable
     private readonly NavDataLoader          dataLoader;
     private readonly NavCacheStore          cacheStore;
     private readonly NavigationService      navigationService;
-    private readonly NavigationMoveExecutor moveExecutor;
-    private readonly DebugGameCollision     debugGameCollision;
+    private readonly NavigationMoveExecutor        moveExecutor;
+    private readonly JumpPredictionOverlayRenderer jumpPredictionOverlay;
+    private readonly DebugGameCollision            debugGameCollision;
     private readonly DebugLayout            debugLayout;
     private readonly PluginIPC              pluginIPC;
     private readonly UITree                 meshTree = new();
@@ -87,6 +90,7 @@ internal sealed partial class DebugWindow : Window, IDisposable
     private float flightVerticalDistance   = 45f;
 
     private bool showWalkColliderOverlay;
+    private bool showJumpPredictionOverlay;
 
     private NavCacheSummary cachedSummary;
     private long            nextCacheRefreshTick;
@@ -104,12 +108,13 @@ internal sealed partial class DebugWindow : Window, IDisposable
         (IsOpen && activeSection == DebugSection.SceneAndMesh);
 
     public bool HasActiveOverlay =>
-        showGroundMeshOverlay    ||
-        showOffMeshLinksOverlay  ||
-        showLogicalLinksOverlay  ||
-        showFlightNodesOverlay   ||
-        showFlightPortalsOverlay ||
-        showWalkColliderOverlay  ||
+        showGroundMeshOverlay     ||
+        showOffMeshLinksOverlay   ||
+        showLogicalLinksOverlay   ||
+        showFlightNodesOverlay    ||
+        showFlightPortalsOverlay  ||
+        showWalkColliderOverlay   ||
+        showJumpPredictionOverlay ||
         Volatile.Read(ref sandboxPreview) != null;
 
     public DebugWindow
@@ -120,9 +125,10 @@ internal sealed partial class DebugWindow : Window, IDisposable
         NavDataStore           dataStore,
         NavDataLoader          dataLoader,
         NavCacheStore          cacheStore,
-        NavigationService      navigationService,
-        NavigationMoveExecutor moveExecutor,
-        DebugGameCollision     debugGameCollision,
+        NavigationService             navigationService,
+        NavigationMoveExecutor        moveExecutor,
+        JumpPredictionOverlayRenderer jumpPredictionOverlay,
+        DebugGameCollision            debugGameCollision,
         DebugLayout            debugLayout,
         PluginIPC              pluginIPC
     )
@@ -133,9 +139,10 @@ internal sealed partial class DebugWindow : Window, IDisposable
         this.dataStore          = dataStore;
         this.dataLoader         = dataLoader;
         this.cacheStore         = cacheStore;
-        this.navigationService  = navigationService;
-        this.moveExecutor       = moveExecutor;
-        this.debugGameCollision = debugGameCollision;
+        this.navigationService     = navigationService;
+        this.moveExecutor          = moveExecutor;
+        this.jumpPredictionOverlay = jumpPredictionOverlay;
+        this.debugGameCollision    = debugGameCollision;
         this.debugLayout        = debugLayout;
         this.pluginIPC          = pluginIPC;
 
@@ -195,6 +202,9 @@ internal sealed partial class DebugWindow : Window, IDisposable
 
         if (showWalkColliderOverlay)
             DrawWalkColliderOverlay();
+
+        if (showJumpPredictionOverlay)
+            DrawJumpPredictionOverlay();
 
         DrawSandboxPreviewOverlay();
         debugGameCollision.DrawVisualizers();
@@ -439,6 +449,11 @@ internal sealed partial class DebugWindow : Window, IDisposable
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("显示步行移动碰撞球（球心 Y+1.01m、半径 0.50m、球底 Y+0.51m 可直爬高度、球顶 Y+1.51m）及脚底投影环");
 
+        ImGui.SameLine(0f, 4f * scale);
+        NavexTheme.DrawLayerToggleChip("ql_jump_pred", "跳跃预测", ref showJumpPredictionOverlay);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("显示通用跳跃起跳窗口、地面可支撑跑道截止线、前摇离地圆盘、碰撞球预测轨迹、落点范围与实时诊断卡片");
+
         var drawerText = "图层参数";
         var clearText  = "关闭全部图层";
         var btnPadX    = ImGui.GetStyle().FramePadding.X * 2f;
@@ -459,12 +474,13 @@ internal sealed partial class DebugWindow : Window, IDisposable
 
         if (ImGui.Button($"{clearText}##ql_clear"))
         {
-            showGroundMeshOverlay    = false;
-            showOffMeshLinksOverlay  = false;
-            showLogicalLinksOverlay  = false;
-            showFlightNodesOverlay   = false;
-            showFlightPortalsOverlay = false;
-            showWalkColliderOverlay  = false;
+            showGroundMeshOverlay     = false;
+            showOffMeshLinksOverlay   = false;
+            showLogicalLinksOverlay   = false;
+            showFlightNodesOverlay    = false;
+            showFlightPortalsOverlay  = false;
+            showWalkColliderOverlay   = false;
+            showJumpPredictionOverlay = false;
         }
 
         ImGui.EndGroup();

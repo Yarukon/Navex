@@ -3,6 +3,8 @@ using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Layer;
 using Lumina.Excel.Sheets;
+using Navex.Core.Build.Ground;
+using LayoutPathInstance = Navex.UI.Debug.Layout.PathLayoutInstance;
 
 namespace Navex.Game.Scene;
 
@@ -13,6 +15,7 @@ public class SceneDefinition
     public uint TerritoryContentFinderConditionID;
     public uint ContentsFinderConditionID;
     public SortedSet<uint> FestivalLayers = [];
+    public Dictionary<ushort, ushort> ActiveFestivals = new();
     public List<uint> ZoneSGs = [];
     public List<string> Terrains = [];
     public Dictionary<uint, (Transform transform, Vector3 bbMin, Vector3 bbMax)> AnalyticShapes = new(); // key = crc; used by bgparts
@@ -20,6 +23,20 @@ public class SceneDefinition
     public List<(ulong key, Transform transform, uint crc, ulong matId, ulong matMask, bool analytic)> BgParts = [];
     public List<(ulong key, Transform transform, uint crc, ulong matId, ulong matMask, ColliderType type)> Colliders = [];
     public List<(ulong key, Transform transform)> ExitRanges = [];
+    public List<LayoutClientPath> ClientPaths = [];
+    public List<LayoutEventRange> EventRanges = [];
+    public List<LayoutPopRange> PopRanges = [];
+
+    public LayoutClientPathSceneData ToClientPathSceneData() =>
+        new
+        (
+            TerritoryIntendedUse,
+            ActiveFestivals,
+            FestivalLayers,
+            ClientPaths,
+            EventRanges,
+            PopRanges
+        );
 
     public unsafe void FillFromActiveLayout
     (
@@ -62,6 +79,16 @@ public class SceneDefinition
         {
             if (v.Value->FestivalId != 0)
                 FestivalLayers.Add(((uint)v.Value->FestivalSubId << 16) | v.Value->FestivalId);
+        }
+
+        foreach (var festival in layout->ActiveFestivals)
+        {
+            if (festival.Id == 0)
+                continue;
+
+            if (!ActiveFestivals.TryGetValue(festival.Id, out var existingPhase) ||
+                festival.Phase > existingPhase)
+                ActiveFestivals[festival.Id] = festival.Phase;
         }
 
         foreach (var (k, v) in layout->CrcToAnalyticShapeData)
@@ -134,6 +161,66 @@ public class SceneDefinition
         {
             foreach (var (k, v) in *exitRanges)
                 ExitRanges.Add((k, *v.Value->GetTransformImpl()));
+        }
+
+        var clientPaths = layout->InstancesByType.FindPtr(InstanceType.ClientPath);
+
+        if (clientPaths != null)
+        {
+            foreach (var (k, v) in *clientPaths)
+            {
+                var instPath = (LayoutPathInstance*)v.Value;
+                var def      = instPath->Definition;
+                if (def == null || def->SegmentsArray == null || def->NumSegments < 2)
+                    continue;
+
+                var segments = def->Segments;
+                var points   = new Vector3[segments.Length];
+                for (var i = 0; i < segments.Length; ++i)
+                    points[i] = segments[i].Position;
+
+                var instanceId = v.Value->Id.InstanceKey != 0 ?
+                                     v.Value->Id.InstanceKey :
+                                     (uint)(k >> 32);
+                ClientPaths.Add(new(instanceId, points));
+            }
+        }
+
+        var eventRanges = layout->InstancesByType.FindPtr(InstanceType.EventRange);
+
+        if (eventRanges != null)
+        {
+            foreach (var (k, v) in *eventRanges)
+            {
+                var cast      = (TriggerBoxLayoutInstance*)v.Value;
+                var transform = *v.Value->GetTransformImpl();
+                var shape = cast->Type switch
+                {
+                    ColliderType.Box      => LayoutRangeShape.Box,
+                    ColliderType.Sphere   => LayoutRangeShape.Sphere,
+                    ColliderType.Cylinder => LayoutRangeShape.Cylinder,
+                    ColliderType.Plane    => LayoutRangeShape.Plane,
+                    _                     => LayoutRangeShape.None
+                };
+                var instanceId = v.Value->Id.InstanceKey != 0 ?
+                                     v.Value->Id.InstanceKey :
+                                     (uint)(k >> 32);
+                EventRanges.Add(new(instanceId, transform.Translation, transform.Rotation, transform.Scale, shape));
+            }
+        }
+
+        var popRanges = layout->InstancesByType.FindPtr(InstanceType.PopRange);
+
+        if (popRanges != null)
+        {
+            foreach (var (k, v) in *popRanges)
+            {
+                var transform = *v.Value->GetTransformImpl();
+                var instanceId = v.Value->Id.InstanceKey != 0 ?
+                                     v.Value->Id.InstanceKey :
+                                     (uint)(k >> 32);
+                PopRanges.Add(new(instanceId, transform.Translation));
+            }
         }
     }
 

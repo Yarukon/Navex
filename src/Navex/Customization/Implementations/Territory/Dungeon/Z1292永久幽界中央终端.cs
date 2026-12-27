@@ -1,4 +1,4 @@
-﻿using Navex.Customization.Abstractions;
+using Navex.Customization.Abstractions;
 using Navex.Customization.Attributes;
 using Navex.Customization.Extensions;
 using Navex.Game.Scene;
@@ -41,14 +41,9 @@ internal class Z1292永久幽界中央终端 : NavmeshCustomization
         builder.AddOffMeshConnection(new(-20.41367f, -484.79788f, -170.51857f), new(-20.281109f, -484.9981f, -166.43034f), bidirectional: true);
         builder.AddOffMeshConnection(new(270.5428f, -582.79987f, -33.563747f),  new(270.5667f, -582.9989f, -37.213562f),   bidirectional: true);
 
-        // 老一后传送·上
-        builder.AddClientPathConnection(new(265.03302f, -581.89984f, -45.60021f), new(255.37949f, -498.9004f, -49.545013f));
-
+        // 上行传送由 ClientPath 自动解析；下行返回无独立 ClientPath，保留手动连接
         // 老一后传送·下
         builder.AddClientPathConnection(new(251.81793f, -498.9004f, -45.98494f), new(261.6262f, -581.89984f, -41.988052f));
-
-        // 老二后传送·上
-        builder.AddClientPathConnection(new(-71.39022f, -483.9f, -149.2653f), new(-156.8487f, -398.9f, 113.30165f));
 
         // 老二后传送·下
         builder.AddClientPathConnection(new(-152.33615f, -398.9f, 115.94488f), new(-68.12604f, -483.9f, -145.6464f));

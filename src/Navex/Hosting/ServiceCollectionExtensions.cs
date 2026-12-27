@@ -5,6 +5,7 @@ using Navex.Core.Build.Abstractions;
 using Navex.Core.Build.Flight;
 using Navex.Core.Build.Ground;
 using Navex.Core.Codec;
+using Navex.Core.Jump;
 using Navex.Core.Logging;
 using Navex.Core.Query;
 using Navex.Core.Query.Flight;
@@ -16,6 +17,7 @@ using Navex.Customization.Attributes;
 using Navex.Editor.Draft;
 using Navex.Editor.View;
 using Navex.Game;
+using Navex.Game.Scene;
 using Navex.Integration;
 using Navex.Runtime;
 using Navex.UI;
@@ -49,7 +51,10 @@ internal static class ServiceCollectionExtensions
 
             services.AddSingleton<GameWorldState>();
             services.AddSingleton<GameLayoutService>();
+            services.AddSingleton<LayoutClientPathRuleProvider>();
             services.AddSingleton<GameControlService>();
+            services.AddSingleton<BGCollisionSupportProbe>();
+            services.AddSingleton<IGroundSupportProbe>(sp => sp.GetRequiredService<BGCollisionSupportProbe>());
             services.AddSingleton<MovementInputHook>();
 
             services.AddSingleton
@@ -88,6 +93,7 @@ internal static class ServiceCollectionExtensions
             services.AddSingleton<DebugDrawer>();
             services.AddSingleton<SettingsView>();
             services.AddSingleton<WaypointOverlayRenderer>();
+            services.AddSingleton<JumpPredictionOverlayRenderer>();
             services.AddSingleton<DebugGameCollision>();
             services.AddSingleton<DebugLayout>();
             services.AddSingleton<MainWindow>();

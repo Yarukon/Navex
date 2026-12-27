@@ -1,5 +1,5 @@
 using System.Numerics;
-using System.Runtime.InteropServices;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
@@ -67,13 +67,15 @@ public unsafe partial class DebugGameCollision
         out Vector2 screenPos
     )
     {
-        if (!GetCursorPos(out var cursor))
+        var mousePos = ImGui.GetMousePos();
+        if (!float.IsFinite(mousePos.X) ||
+            !float.IsFinite(mousePos.Y))
         {
             screenPos = default;
             return false;
         }
 
-        screenPos = new Vector2(cursor.X, cursor.Y) - ImGuiHelpers.MainViewport.Pos;
+        screenPos = mousePos - ImGuiHelpers.MainViewport.Pos;
         var windowSize = ImGuiHelpers.MainViewport.Size;
         return screenPos.X >= 0           &&
                screenPos.X < windowSize.X &&
@@ -111,18 +113,5 @@ public unsafe partial class DebugGameCollision
             renderer.AddInstance(new(world, color));
             renderer.AddMesh(firstVertex, firstPrimitive, part.Primitives.Count, firstInstance, 1);
         }
-    }
-
-    [LibraryImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool GetCursorPos
-    (
-        out CursorPoint point
-    );
-
-    private struct CursorPoint
-    {
-        public int X;
-        public int Y;
     }
 }

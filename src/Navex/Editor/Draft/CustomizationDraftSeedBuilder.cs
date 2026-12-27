@@ -256,10 +256,10 @@ internal static class CustomizationDraftSeedBuilder
             switch (kind)
             {
                 case Shape.Wall:
-                    half.Z = 0.005f;
+                    half.Z = 0f;
                     break;
                 case Shape.WalkableFloor:
-                    half.Y = 0.005f;
+                    half.Y = 0f;
                     break;
             }
 

@@ -28,14 +28,26 @@ internal sealed partial class WorldEditor
     IDataManager            dataManager
 )
 {
-    private const uint ACTIVE  = 0xFF55DEFF;
-    private const uint PREVIEW = 0xFFFFE95A;
+    private const uint ACTIVE      = 0xFF55DEFF;
+    private const uint PREVIEW     = 0xFFFFE95A;
+    private const uint HANDLE_EDGE = 0xFFFFD866;
 
     private sealed record Drag
     (
         Vector3         Start,
         Vector3         Normal,
         Action<Vector3> Move
+    );
+
+    private sealed record HandleCandidate
+    (
+        Vector3         Point,
+        Vector2         Screen,
+        Vector3         PlaneNormal,
+        Action<Vector3> Move,
+        uint            Color,
+        string          Label,
+        float           Radius
     );
 
     private readonly SceneExtractor   shapes = new(new(), dataManager);
@@ -46,6 +58,10 @@ internal sealed partial class WorldEditor
     private          bool             selecting;
     private          bool             selectingScene;
     private          bool             leftDown;
+    private          bool             captureOwned;
+    private          bool             captureHovered;
+    private          bool             captureActive;
+    private          bool             captureRendered;
     private          bool             showAll = true;
     private          string           prompt  = "";
 
@@ -77,7 +93,11 @@ internal sealed partial class WorldEditor
         start          = null;
         selecting      = false;
         selectingScene = false;
-        prompt         = "";
+        captureOwned    = false;
+        captureHovered  = false;
+        captureActive   = false;
+        captureRendered = false;
+        prompt          = "";
     }
 
     public void Pick(string title, Action<Vector3> apply)
@@ -180,6 +200,7 @@ internal sealed partial class WorldEditor
 
     public void Draw(DraftDocument document, SceneBrowser? browser, SceneExtractor? scene, bool editing)
     {
+        var wasCaptureRendered = captureRendered;
         var down = GetAsyncKeyState(0x01) < 0;
         var pressed = down &&
                       !leftDown;
@@ -202,20 +223,34 @@ internal sealed partial class WorldEditor
         if (size.X <= 0 ||
             size.Y <= 0 ||
             !Matrix4x4.Invert(drawer.ViewProj, out var inverse))
+        {
+            captureOwned    = false;
+            captureHovered  = false;
+            captureActive   = false;
+            captureRendered = false;
             return;
+        }
 
         var clip      = new Vector3((2 * viewport.X / size.X) - 1, 1 - (2 * viewport.Y / size.Y), 1);
         var projected = Vector4.Transform(clip, inverse);
         if (MathF.Abs(projected.W) < 0.00001f)
+        {
+            captureOwned    = false;
+            captureHovered  = false;
+            captureActive   = false;
+            captureRendered = false;
             return;
+        }
 
         var direction = Vector3.Normalize((new Vector3(projected.X, projected.Y, projected.Z) / projected.W) - drawer.Origin);
         var ray       = new Ray(drawer.Origin.AsPoint(), direction.AsPoint());
-        var allowed = focused                                             &&
-                      inViewport                                          &&
-                      !ImGui.GetIO().WantCaptureMouse                     &&
-                      !ImGui.IsWindowHovered(ImGuiHoveredFlags.AnyWindow) &&
-                      !ImGui.IsAnyItemActive();
+        var blockedByOtherUi =
+            (ImGui.GetIO().WantCaptureMouse && !captureOwned)                       ||
+            (ImGui.IsWindowHovered(ImGuiHoveredFlags.AnyWindow) && !captureHovered) ||
+            (ImGui.IsAnyItemActive() && !captureActive);
+        var allowed = focused    &&
+                      inViewport &&
+                      !blockedByOtherUi;
         var clicked = allowed &&
                       pressed;
         var canDrag = editing &&
@@ -237,7 +272,8 @@ internal sealed partial class WorldEditor
         }
 
         if (drag != null &&
-            allowed)
+            focused      &&
+            inViewport)
         {
             var denominator = Vector3.Dot(direction, drag.Normal);
 
@@ -445,6 +481,11 @@ internal sealed partial class WorldEditor
 
         if (testing)
         {
+            captureOwned    = false;
+            captureHovered  = false;
+            captureActive   = false;
+            captureRendered = false;
+
             if (selectedSection == null)
             {
                 if (clicked)
@@ -484,7 +525,16 @@ internal sealed partial class WorldEditor
         }
 
         if (!canDrag)
+        {
+            captureOwned    = false;
+            captureHovered  = false;
+            captureActive   = false;
+            captureRendered = false;
             return;
+        }
+
+        HandleCandidate? bestHandle       = null;
+        var              bestHandleDistSq = 196f; // 14px hit radius
 
         switch (current)
         {
@@ -501,35 +551,181 @@ internal sealed partial class WorldEditor
                 Handle(cylinder.End,   point => cylinder.End   = point);
                 break;
             case DraftSceneColliderInsertion shape:
-                var half = (shape.Max - shape.Min) * 0.5f;
+                var boundsMin = Vector3.Min(shape.Min, shape.Max);
+                var boundsMax = Vector3.Max(shape.Min, shape.Max);
+                var center    = (boundsMin + boundsMax) * 0.5f;
+                var half      = (boundsMax - boundsMin) * 0.5f;
                 Handle
                 (
-                    (shape.Max + shape.Min) * 0.5f,
+                    center,
                     point =>
                     {
                         shape.Min = point - half;
                         shape.Max = point + half;
                     }
                 );
+
+                if (shape.Kind is Shape.WalkableFloor or Shape.Wall or Shape.OrientedBox or Shape.Ramp)
+                {
+                    var (sin, cos)      = MathF.SinCos(float.DegreesToRadians(shape.RotationDegrees));
+                    var axisX           = new Vector3(cos, 0f, -sin);
+                    var axisZ           = new Vector3(sin, 0f, cos);
+                    var horizontalPlane = MathF.Abs(direction.Y) >= 0.15f ? Vector3.UnitY : direction;
+                    var minSize         = shape.Kind == Shape.WalkableFloor ? 0.1f : 0.01f;
+                    var baseHalf = shape.Kind switch
+                    {
+                        Shape.WalkableFloor => half with { Y = 0f },
+                        Shape.Wall          => half with { Z = 0f },
+                        _                   => half
+                    };
+                    var lengthLabel = shape.Kind == Shape.Wall ? "拖动调整宽度" : "拖动调整长度";
+
+                    EdgeHandle(axisX,  0, baseHalf.X, horizontalPlane, lengthLabel);
+                    EdgeHandle(-axisX, 0, baseHalf.X, horizontalPlane, lengthLabel);
+
+                    if (shape.Kind != Shape.Wall)
+                    {
+                        EdgeHandle(axisZ,  2, baseHalf.Z, horizontalPlane, "拖动调整宽度");
+                        EdgeHandle(-axisZ, 2, baseHalf.Z, horizontalPlane, "拖动调整宽度");
+                    }
+
+                    if (shape.Kind != Shape.WalkableFloor)
+                    {
+                        EdgeHandle(Vector3.UnitY,  1, baseHalf.Y, direction, "拖动调整高度");
+                        EdgeHandle(-Vector3.UnitY, 1, baseHalf.Y, direction, "拖动调整高度");
+                    }
+
+                    void EdgeHandle(Vector3 signedAxis, int axisIndex, float startExtent, Vector3 planeNormal, string label)
+                    {
+                        var handlePos = center + (signedAxis * startExtent);
+                        var anchor    = center - (signedAxis * startExtent);
+                        Handle
+                        (
+                            handlePos,
+                            hitPoint =>
+                            {
+                                var span         = Math.Max(minSize, Vector3.Dot(hitPoint - anchor, signedAxis));
+                                var nextHalfAxis = span * 0.5f;
+                                var nextCenter   = anchor + (signedAxis * nextHalfAxis);
+                                var nextHalf = axisIndex switch
+                                {
+                                    0 => baseHalf with { X = nextHalfAxis },
+                                    1 => baseHalf with { Y = nextHalfAxis },
+                                    _ => baseHalf with { Z = nextHalfAxis }
+                                };
+                                shape.Min = nextCenter - nextHalf;
+                                shape.Max = nextCenter + nextHalf;
+                            },
+                            planeNormal,
+                            HANDLE_EDGE,
+                            label,
+                            4.5f
+                        );
+                    }
+                }
+
                 break;
             case DraftSceneInstancePatch { Kind: InstanceKind.Insert or InstanceKind.Transform } patch:
                 Handle(patch.WorldTransform.Row3, point => patch.WorldTransform.Row3 = point);
                 break;
         }
 
+        if (drag == null && bestHandle != null)
+        {
+            drawer.DrawWorldPointFilled(bestHandle.Point, bestHandle.Radius + 2f, bestHandle.Color);
+            drawer.DrawWorldText(bestHandle.Point, bestHandle.Label, bestHandle.Color);
+        }
+
+        if (drag != null || bestHandle != null)
+        {
+            var     mainViewport = ImGuiHelpers.MainViewport;
+            Vector2 winPos;
+            Vector2 winSize;
+            if (drag != null)
+            {
+                winPos  = mainViewport.Pos;
+                winSize = mainViewport.Size;
+            }
+            else
+            {
+                winSize = new(32f, 32f);
+                winPos  = bestHandle!.Screen - (winSize * 0.5f);
+            }
+
+            const ImGuiWindowFlags CAPTURE_FLAGS =
+                ImGuiWindowFlags.NoDecoration          |
+                ImGuiWindowFlags.NoScrollWithMouse     |
+                ImGuiWindowFlags.NoMove                |
+                ImGuiWindowFlags.NoBackground          |
+                ImGuiWindowFlags.NoSavedSettings       |
+                ImGuiWindowFlags.NoFocusOnAppearing    |
+                ImGuiWindowFlags.NoBringToFrontOnFocus |
+                ImGuiWindowFlags.NoNav;
+
+            ImGui.SetNextWindowViewport(mainViewport.ID);
+            ImGui.SetNextWindowPos(winPos, ImGuiCond.Always);
+            ImGui.SetNextWindowSize(winSize, ImGuiCond.Always);
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding,    Vector2.Zero);
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowMinSize,    Vector2.Zero);
+
+            var firstCaptureFrame = !wasCaptureRendered;
+            captureRendered       = true;
+
+            if (ImGui.Begin("##NavexWorldHandleCapture", CAPTURE_FLAGS))
+            {
+                ImGui.InvisibleButton("##handle", winSize);
+                if (drag == null       &&
+                    bestHandle != null &&
+                    (ImGui.IsItemActivated() || (ImGui.IsItemHovered() && ImGui.IsMouseClicked(ImGuiMouseButton.Left))))
+                    drag = new(bestHandle.Point, bestHandle.PlaneNormal, bestHandle.Move);
+
+                captureHovered = ImGui.IsWindowHovered() || firstCaptureFrame || drag != null;
+                captureActive  = ImGui.IsItemActive() || drag != null;
+                captureOwned   = captureHovered || captureActive;
+            }
+            else
+            {
+                captureHovered = firstCaptureFrame || drag != null;
+                captureActive  = drag != null;
+                captureOwned   = captureHovered || captureActive;
+            }
+
+            ImGui.End();
+            ImGui.PopStyleVar(3);
+        }
+        else
+        {
+            captureRendered = false;
+            captureHovered  = false;
+            captureActive   = false;
+            captureOwned    = false;
+        }
+
         return;
 
-        void Handle(Vector3 point, Action<Vector3> move)
+        void Handle
+        (
+            Vector3         point,
+            Action<Vector3> move,
+            Vector3?        planeNormal = null,
+            uint            color       = ACTIVE,
+            string          label       = "拖动调整位置",
+            float           radius      = 5f
+        )
         {
-            drawer.DrawWorldPointFilled(point, 5, ACTIVE);
-            if (!allowed                                        ||
-                !drawer.TryWorldToScreen(point, out var screen) ||
-                Vector2.DistanceSquared(mouse, screen) > 100)
+            drawer.DrawWorldPointFilled(point, radius, color);
+            if (drag != null ||
+                !allowed     ||
+                !drawer.TryWorldToScreen(point, out var screen))
                 return;
 
-            drawer.DrawWorldText(point, "拖动调整位置", ACTIVE);
-            if (clicked)
-                drag = new(point, direction, move);
+            var distSq = Vector2.DistanceSquared(mouse, screen);
+            if (distSq > bestHandleDistSq)
+                return;
+
+            bestHandleDistSq = distSq;
+            bestHandle       = new(point, screen, planeNormal ?? direction, move, color, label, radius);
         }
 
         float Segment(Vector3 from, Vector3 to, bool both, uint color, bool offMesh)
@@ -673,15 +869,21 @@ internal sealed partial class WorldEditor
             case Shape.Wall:
             case Shape.OrientedBox:
             case Shape.Ramp:
+            case Shape.WalkableFloor:
                 half.X = length;
                 half.Z = shape switch
                 {
-                    Shape.Wall => 0.005f,
-                    Shape.Ramp => 0.75f,
-                    _          => 0.5f
+                    Shape.Wall          => 0f,
+                    Shape.WalkableFloor => 1f,
+                    Shape.Ramp          => 0.75f,
+                    _                   => 0.5f
                 };
 
-                if (shape == Shape.Ramp)
+                if (shape == Shape.WalkableFloor)
+                {
+                    half.Y = 0f;
+                }
+                else if (shape == Shape.Ramp)
                 {
                     half.Y   = Math.Max(0.05f, delta.Y * 0.5f);
                     center.Y = first.Y + half.Y;
@@ -692,9 +894,6 @@ internal sealed partial class WorldEditor
             case Shape.Sphere:
                 center = first;
                 half   = new(Math.Max(delta.Length(), 0.05f));
-                break;
-            case Shape.WalkableFloor:
-                half.Y = 0.005f;
                 break;
         }
 

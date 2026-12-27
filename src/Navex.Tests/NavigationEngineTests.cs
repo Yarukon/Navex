@@ -3161,4 +3161,598 @@ public sealed class NavigationEngineTests
         mesh.Instances.Add(new(3, Matrix4x3.Identity, part.LocalBounds, material, PrimitiveFlags.None, PrimitiveFlags.None));
         return mesh;
     }
+
+    [Fact]
+    public void ForceWalkableNarrowIsolatedFloorGeneratesNavmeshAndSupportsManualJump()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.FileMesh, -10f, 10f, -10f, 10f, 0f, mat));
+
+        var narrowFloor = CreateQuadMesh(MeshType.FileMesh, 2.0f, 2.6f, 0.0f, 1.0f, 1.5f, mat);
+        narrowFloor.Instances[0].ForceSetPrimFlags |= PrimitiveFlags.ForceWalkable;
+        scene.Meshes.Add("narrow-peg", narrowFloor);
+
+        var data = new GroundNavBuilder().Build("test-force-walkable-narrow-peg", scene, new());
+
+        try
+        {
+            var links = new LogicalLinkSet
+            (
+                [new LogicalLink(0, new(1.0f, 0f, 0.5f), new(2.3f, 1.5f, 0.5f), LogicalLinkKind.Jump, false, 0f, 0f)]
+            );
+            var result = new GroundPlanner().Plan(data, links, new(new(0f, 0.2f, 0.5f), new(2.3f, 1.6f, 0.5f)));
+
+            Assert.Equal(PathfindStatus.Complete, result.Status);
+            Assert.Contains(result.Steps, s => s.Action == NavigationActionKind.Jump);
+            Assert.True(result.FinalDestination.Y >= 1.2f, $"Expected final Y >= 1.2, got {result.FinalDestination.Y}");
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void ManualJumpLogicalLinkWithZeroIdIsNotBypassedByDetourRefinement()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.FileMesh, -10f, 20f, -10f, 12f, 0f, mat));
+        scene.Meshes.Add("ramp", CreateSolidRampWedgeMesh(MeshType.FileMesh, 0f, 8f, 0f, 4f, 0f, 2.0f, mat));
+        scene.Meshes.Add("platform", CreateBoxMesh(MeshType.FileMesh, new(8f, -1f, 0f), new(16f, 2.0f, 4f), mat));
+
+        var data = new GroundNavBuilder().Build("test-manual-jump-no-bypass", scene, new() { GenerateUpwardJumpLinks = false });
+
+        try
+        {
+            var links = new LogicalLinkSet
+            (
+                [new LogicalLink(0, new(1.0f, 0f, -1.5f), new(9.0f, 2.0f, 1.0f), LogicalLinkKind.Jump, false, 0f, 0f)]
+            );
+            var result = new GroundPlanner().Plan(data, links, new(new(0.5f, 0.2f, -1.5f), new(12f, 2.2f, 2f)));
+
+            Assert.Equal(PathfindStatus.Complete, result.Status);
+            Assert.Contains(result.Steps, s => s.Action == NavigationActionKind.Jump);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void ManualLogicalLinkPreservesAuthoredEndpointHeightsAgainstVoxelQuantization()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        var lower = CreateQuadMesh(MeshType.FileMesh, -2f, 2f, -2f, 2f, 17.41f, mat);
+        lower.Instances[0].ForceSetPrimFlags |= PrimitiveFlags.ForceWalkable;
+        scene.Meshes.Add("lower", lower);
+
+        var upper = CreateQuadMesh(MeshType.FileMesh, 1f, 4f, -2f, 2f, 19.21f, mat);
+        upper.Instances[0].ForceSetPrimFlags |= PrimitiveFlags.ForceWalkable;
+        scene.Meshes.Add("upper", upper);
+
+        var data = new GroundNavBuilder().Build("test-manual-link-preserve-y", scene, new() { GenerateUpwardJumpLinks = false });
+
+        try
+        {
+            var links = new LogicalLinkSet
+            (
+                [new LogicalLink(1, new(0f, 17.41f, 0f), new(2.5f, 19.21f, 0f), LogicalLinkKind.Jump, false, 0f, 0f)]
+            );
+            var result = new GroundPlanner().Plan(data, links, new(new(-0.5f, 17.41f, 0f), new(3.0f, 19.21f, 0f)));
+
+            Assert.Equal(PathfindStatus.Complete, result.Status);
+            var jumpStep = Assert.Single(result.Steps, s => s.Action == NavigationActionKind.Jump);
+            Assert.InRange(MathF.Abs(jumpStep.Start.Y - 17.41f), 0f, 0.001f);
+            Assert.InRange(MathF.Abs(jumpStep.End.Y - 19.21f), 0f, 0.001f);
+            Assert.True(jumpStep.End.Y - jumpStep.Start.Y <= WorldCharacterPhysics.JUMP_HEIGHT);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void ManualJumpSeparatesAuthoredSlopeLipFromErodedNavmeshExit()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        var lower = CreateQuadMesh(MeshType.FileMesh, -1f, 2f, -2f, 2f, 20.91f, mat);
+        lower.Instances[0].ForceSetPrimFlags |= PrimitiveFlags.ForceWalkable;
+        scene.Meshes.Add("lower", lower);
+
+        // ~33.5° rising roof ramp starting at X=2.0, Y=22.65 up to X=6.0, Y=25.30.
+        // Erosion pushes the walkable mesh edge upslope (>0.35m above the authored eave lip).
+        scene.Meshes.Add("roof-ramp", CreateSolidRampWedgeMesh(MeshType.FileMesh, 2f, 6f, -2f, 2f, 22.65f, 25.30f, mat));
+
+        var data = new GroundNavBuilder().Build("test-manual-jump-slope-lip", scene, new() { GenerateUpwardJumpLinks = false });
+
+        try
+        {
+            var authoredStart = new Vector3(1.1f, 20.910149f, 0f);
+            var authoredEnd   = new Vector3(2.08f, 22.684814f, 0f);
+            var links = new LogicalLinkSet
+            (
+                [new LogicalLink(1, authoredStart, authoredEnd, LogicalLinkKind.Jump, false, 0f, 0f)]
+            );
+            var result = new GroundPlanner().Plan(data, links, new(new(0.2f, 20.91f, 0f), new(4.5f, 24.3f, 0f)));
+
+            Assert.Equal(PathfindStatus.Complete, result.Status);
+            var jumpIndex = -1;
+
+            for (var i = 0; i < result.Steps.Count; ++i)
+            {
+                if (result.Steps[i].Action == NavigationActionKind.Jump)
+                {
+                    jumpIndex = i;
+                    break;
+                }
+            }
+
+            Assert.True(jumpIndex >= 0);
+            var jumpStep = result.Steps[jumpIndex];
+            Assert.True(Vector3.Distance(jumpStep.Start, authoredStart) <= 0.001f, $"Expected Start={authoredStart}, got {jumpStep.Start}");
+            Assert.True(Vector3.Distance(jumpStep.End,   authoredEnd)   <= 0.001f, $"Expected End={authoredEnd}, got {jumpStep.End}");
+            Assert.True(jumpStep.End.Y - jumpStep.Start.Y <= WorldCharacterPhysics.CLIENT_MAX_JUMP_LANDING_HEIGHT);
+
+            Assert.True(jumpIndex + 1 < result.Steps.Count);
+            var walkAfterJump = result.Steps[jumpIndex + 1];
+            Assert.Equal(NavigationActionKind.Walk, walkAfterJump.Action);
+            Assert.True(Vector3.Distance(walkAfterJump.Start, jumpStep.End) <= 0.001f, $"Expected walk Start={jumpStep.End}, got {walkAfterJump.Start}");
+            Assert.True(result.FinalDestination.X >= 4.0f && result.FinalDestination.Y >= 23.8f);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void ChainedManualJumpOverRailingUsesVirtualRelayWithoutSnappingThroughWallOrUpLayer()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        var lowerRoof = CreateQuadMesh(MeshType.FileMesh, -6f, 0f, -2f, 2f, 25.46f, mat);
+        lowerRoof.Instances[0].ForceSetPrimFlags |= PrimitiveFlags.ForceWalkable;
+        scene.Meshes.Add("lower-roof", lowerRoof);
+
+        var platform = CreateQuadMesh(MeshType.FileMesh, 1.0f, 6.0f, -2f, 2f, 26.60f, mat);
+        platform.Instances[0].ForceSetPrimFlags |= PrimitiveFlags.ForceWalkable;
+        scene.Meshes.Add("platform", platform);
+
+        // Solid railing wall separating the tiny outer ledge (X=0.45, Y=26.60) from the platform behind it.
+        scene.Meshes.Add("railing-wall", CreateBoxMesh(MeshType.FileMesh, new(0.6f, 26.60f, -2f), new(1.0f, 27.76f, 2f), mat));
+
+        var railingTop = CreateQuadMesh(MeshType.FileMesh, 0.6f, 1.2f, -2f, 2f, 27.76f, mat);
+        railingTop.Instances[0].ForceSetPrimFlags |= PrimitiveFlags.ForceWalkable;
+        scene.Meshes.Add("railing-top", railingTop);
+
+        var data = new GroundNavBuilder().Build("test-chained-relay-railing", scene, new() { GenerateUpwardJumpLinks = false });
+
+        try
+        {
+            var bStart1End = new Vector3(0.45f, 26.60f, 0f);
+            var bStart2End = new Vector3(0.90f, 27.76f, 0f);
+            var links = new LogicalLinkSet
+            (
+                [
+                    new LogicalLink(1, new(-0.2f, 25.46f, 0f), bStart1End, LogicalLinkKind.Jump, false, 0f, 0f),
+                    new LogicalLink(2, bStart1End,              bStart2End, LogicalLinkKind.Jump, false, 0f, 0f)
+                ]
+            );
+
+            // 1. From lower roof to platform behind the railing: must keep both chained jumps via virtual relay.
+            var fullPath = new GroundPlanner().Plan(data, links, new(new(-3.0f, 25.46f, 0f), new(4.5f, 26.60f, 0f)));
+            Assert.Equal(PathfindStatus.Complete, fullPath.Status);
+
+            var jumps = fullPath.Steps.Where(s => s.Action == NavigationActionKind.Jump).ToList();
+            Assert.Equal(2, jumps.Count);
+            Assert.True(Vector3.Distance(jumps[0].End,   bStart1End) <= 0.001f, $"Expected BStart1.End={bStart1End}, got {jumps[0].End}");
+            Assert.True(Vector3.Distance(jumps[1].Start, bStart1End) <= 0.001f, $"Expected BStart2.Start={bStart1End}, got {jumps[1].Start}");
+            Assert.True(Vector3.Distance(jumps[1].End,   bStart2End) <= 0.001f, $"Expected BStart2.End={bStart2End}, got {jumps[1].End}");
+
+            var firstJumpIdx = fullPath.Steps.ToList().FindIndex(s => s.Action == NavigationActionKind.Jump);
+            Assert.Equal(NavigationActionKind.Jump, fullPath.Steps[firstJumpIdx + 1].Action);
+
+            // 2. Starting directly on the off-mesh ledge must take BStart2 up onto the railing rather than phasing through the wall.
+            var ledgePath = new GroundPlanner().Plan(data, links, new(new(0.30f, 26.60f, 0f), new(4.5f, 26.60f, 0f)));
+            Assert.Equal(PathfindStatus.Complete, ledgePath.Status);
+            Assert.Equal(NavigationActionKind.Jump, ledgePath.Steps[0].Action);
+            Assert.True(Vector3.Distance(ledgePath.Steps[0].End, bStart2End) <= 0.001f, $"Expected jump onto railing {bStart2End}, got {ledgePath.Steps[0].End}");
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void ChainedManualJumpAndDropWorksWithoutAnyAuxiliaryLedgeOrRailingFloor()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        var lowerRoof = CreateQuadMesh(MeshType.FileMesh, -6f, 0f, -2f, 2f, 25.46f, mat);
+        lowerRoof.Instances[0].ForceSetPrimFlags |= PrimitiveFlags.ForceWalkable;
+        scene.Meshes.Add("lower-roof", lowerRoof);
+
+        // Solid railing wall separating the tiny outer ledge (X=0.45, Y=26.60) from the platform behind it.
+        // Intentionally NO L5 ledge floor and NO L6 railing-top floor.
+        scene.Meshes.Add("railing-wall", CreateBoxMesh(MeshType.FileMesh, new(0.6f, 26.60f, -2f), new(1.0f, 27.76f, 2f), mat));
+
+        var platform = CreateQuadMesh(MeshType.FileMesh, 1.0f, 6.0f, -2f, 2f, 26.60f, mat);
+        platform.Instances[0].ForceSetPrimFlags |= PrimitiveFlags.ForceWalkable;
+        scene.Meshes.Add("platform", platform);
+
+        var data = new GroundNavBuilder().Build("test-chained-jump-jump-drop-no-aux", scene, new() { GenerateUpwardJumpLinks = false });
+
+        try
+        {
+            var entryPt = new Vector3(-0.2f, 25.46f, 0f);
+            var ledgePt = new Vector3(0.45f, 26.60f, 0f);
+            var railPt  = new Vector3(0.90f, 27.76f, 0f);
+            var dropPt  = new Vector3(1.60f, 26.60f, 0f);
+
+            var links = new LogicalLinkSet
+            (
+                [
+                    new LogicalLink(1, entryPt, ledgePt, LogicalLinkKind.Jump, false, 0f, 0f),
+                    new LogicalLink(2, ledgePt, railPt,  LogicalLinkKind.Jump, false, 0f, 0f),
+                    new LogicalLink(3, railPt,  dropPt,  LogicalLinkKind.Drop, false, 0f, 0f)
+                ]
+            );
+
+            // 1. From lower roof to platform behind the railing: Jump(A->M) -> Jump(M->B) -> Drop(B->D) -> Walk.
+            var fullPath = new GroundPlanner().Plan(data, links, new(new(-3.0f, 25.46f, 0f), new(4.5f, 26.60f, 0f)));
+            Assert.Equal(PathfindStatus.Complete, fullPath.Status);
+
+            var firstJumpIdx = fullPath.Steps.ToList().FindIndex(s => s.Action == NavigationActionKind.Jump);
+            Assert.True(firstJumpIdx >= 0);
+            Assert.True(firstJumpIdx + 2 < fullPath.Steps.Count);
+            Assert.Equal(NavigationActionKind.Jump, fullPath.Steps[firstJumpIdx].Action);
+            Assert.Equal(NavigationActionKind.Jump, fullPath.Steps[firstJumpIdx + 1].Action);
+            Assert.Equal(NavigationActionKind.Drop, fullPath.Steps[firstJumpIdx + 2].Action);
+            Assert.True(Vector3.Distance(fullPath.Steps[firstJumpIdx].End,       ledgePt) <= 0.001f);
+            Assert.True(Vector3.Distance(fullPath.Steps[firstJumpIdx + 1].Start, ledgePt) <= 0.001f);
+            Assert.True(Vector3.Distance(fullPath.Steps[firstJumpIdx + 1].End,   railPt)  <= 0.001f);
+            Assert.True(Vector3.Distance(fullPath.Steps[firstJumpIdx + 2].Start, railPt)  <= 0.001f);
+            Assert.True(Vector3.Distance(fullPath.Steps[firstJumpIdx + 2].End,   dropPt)  <= 0.001f);
+
+            // 2. Starting directly on the off-mesh ledge must begin with Jump(M->B) -> Drop(B->D).
+            var ledgePath = new GroundPlanner().Plan(data, links, new(new(0.35f, 26.60f, 0f), new(4.5f, 26.60f, 0f)));
+            Assert.Equal(PathfindStatus.Complete, ledgePath.Status);
+            Assert.True(ledgePath.Steps.Count >= 2);
+            Assert.Equal(NavigationActionKind.Jump, ledgePath.Steps[0].Action);
+            Assert.Equal(NavigationActionKind.Drop, ledgePath.Steps[1].Action);
+            Assert.True(Vector3.Distance(ledgePath.Steps[0].End, railPt) <= 0.001f);
+            Assert.True(Vector3.Distance(ledgePath.Steps[1].End, dropPt) <= 0.001f);
+
+            // 3. Starting below the ledge (same XZ, Y=25.14) must NOT jump directly from M->B.
+            var belowPath = new GroundPlanner().Plan(data, links, new(new(0.35f, 25.14f, 0f), new(4.5f, 26.60f, 0f)));
+            Assert.False(belowPath.Steps.Count > 0 &&
+                         belowPath.Steps[0].Action == NavigationActionKind.Jump &&
+                         Vector3.Distance(belowPath.Steps[0].End, railPt) <= 0.05f);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundPlannerWalksUpAndDownStairsInsteadOfJumpingOntoSideBalustrade()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        // Wide ramp (X: 0..18, Z: 0..6, Y: 0..5.5) with flat landings and a slightly raised sloped balustrade (Z: 6..7.6, +0.85m).
+        scene.Meshes.Add("lower", CreateBoxMesh(MeshType.FileMesh, new(-8f, -1f, -2f), new(0f, 0f, 8f), mat));
+        scene.Meshes.Add("ramp", CreateSolidRampWedgeMesh(MeshType.FileMesh, 0f, 18f, 0f, 6f, 0f, 5.5f, mat));
+        scene.Meshes.Add("upper", CreateBoxMesh(MeshType.FileMesh, new(18f, -1f, -2f), new(26f, 5.5f, 8f), mat));
+
+        var balustradePart = new MeshPart
+        {
+            Vertices =
+            [
+                new(0f,  0f,    6f),
+                new(18f, 0f,    6f),
+                new(18f, 6.35f, 6f),
+                new(0f,  0.85f, 6f),
+                new(0f,  0f,    7.6f),
+                new(18f, 0f,    7.6f),
+                new(18f, 6.35f, 7.6f),
+                new(0f,  0.85f, 7.6f)
+            ],
+            Primitives =
+            [
+                new(3, 6, 2, CollisionMaterial.GetFlags(mat), mat),
+                new(3, 7, 6, CollisionMaterial.GetFlags(mat), mat),
+                new(0, 2, 1, CollisionMaterial.GetFlags(mat), mat),
+                new(0, 3, 2, CollisionMaterial.GetFlags(mat), mat),
+                new(4, 5, 6, CollisionMaterial.GetFlags(mat), mat),
+                new(4, 6, 7, CollisionMaterial.GetFlags(mat), mat),
+                new(0, 7, 3, CollisionMaterial.GetFlags(mat), mat),
+                new(0, 4, 7, CollisionMaterial.GetFlags(mat), mat),
+                new(1, 2, 6, CollisionMaterial.GetFlags(mat), mat),
+                new(1, 6, 5, CollisionMaterial.GetFlags(mat), mat)
+            ],
+            LocalBounds = new(new(0f, 0f, 6f), new(18f, 6.35f, 7.6f))
+        };
+        var balustradeMesh = new Mesh { MeshType = MeshType.FileMesh, LocalBounds = balustradePart.LocalBounds };
+        balustradeMesh.Parts.Add(balustradePart);
+        balustradeMesh.Instances.Add(new(4, Matrix4x3.Identity, balustradePart.LocalBounds, mat, PrimitiveFlags.None, PrimitiveFlags.None));
+        scene.Meshes.Add("balustrade", balustradeMesh);
+
+        var data = new GroundNavBuilder().Build("test-stairs-side-balustrade", scene, new());
+
+        try
+        {
+            Assert.True(data.GeneratedUpwardJumpLinkCount > 0, "Expected auto jump links onto balustrade");
+            Assert.True(data.GeneratedDropDownLinkCount > 0, "Expected auto drop links off balustrade");
+
+            var planner = new GroundPlanner();
+
+            var upPath = planner.Plan(data, LogicalLinkSet.Empty, new(new(-3f, 0.2f, 5.2f), new(22f, 5.7f, 5.2f)));
+            Assert.Equal(PathfindStatus.Complete, upPath.Status);
+            Assert.DoesNotContain(upPath.Steps, step => step.Action is NavigationActionKind.Jump or NavigationActionKind.Drop);
+
+            var downPath = planner.Plan(data, LogicalLinkSet.Empty, new(new(22f, 5.7f, 5.2f), new(-3f, 0.2f, 5.2f)));
+            Assert.Equal(PathfindStatus.Complete, downPath.Status);
+            Assert.DoesNotContain(downPath.Steps, step => step.Action is NavigationActionKind.Jump or NavigationActionKind.Drop);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundPlannerBypassesPointlessSideCurbJumpDropLongConnector()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        // Long flat corridor with a 10m-long, 0.9m-tall curb along one side (exceeds the old 4m connector cap).
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.FileMesh, -4f, 24f, -4f, 8f, 0f, mat));
+        scene.Meshes.Add("curb", CreateBoxMesh(MeshType.FileMesh, new(5f, -0.5f, 4f), new(15f, 0.9f, 5.8f), mat));
+
+        var data = new GroundNavBuilder().Build("test-side-curb-long-connector", scene, new());
+
+        try
+        {
+            Assert.True(data.GeneratedUpwardJumpLinkCount > 0);
+            Assert.True(data.GeneratedDropDownLinkCount > 0);
+
+            var planner = new GroundPlanner();
+            var path    = planner.Plan(data, LogicalLinkSet.Empty, new(new(0f, 0.2f, 3.2f), new(20f, 0.2f, 3.2f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.DoesNotContain(path.Steps, step => step.Action is NavigationActionKind.Jump or NavigationActionKind.Drop);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundPlannerKeepsDirectJumpInsteadOfWideLateralDetourAroundBarrier()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        // Lower deck (Z: -16..0, Y: 0), upper deck (Z: 0..18, Y: 1.6) separated by a jumpable step across X: -16..4,
+        // with a side ramp connecting lower and upper only far to the right (X: 4..8, Z: -8..0).
+        scene.Meshes.Add("lower", CreateBoxMesh(MeshType.FileMesh, new(-16f, -1f, -16f), new(10f, 0f, 0f), mat));
+        scene.Meshes.Add("upper", CreateBoxMesh(MeshType.FileMesh, new(-16f, -1f, 0f),   new(10f, 1.6f, 18f), mat));
+
+        var rampPart = new MeshPart
+        {
+            Vertices =
+            [
+                new(4f, 0f,   -8f),
+                new(8f, 0f,   -8f),
+                new(8f, 0f,    0f),
+                new(4f, 0f,    0f),
+                new(8f, 1.6f,  0f),
+                new(4f, 1.6f,  0f)
+            ],
+            Primitives =
+            [
+                new(0, 5, 4, CollisionMaterial.GetFlags(mat), mat),
+                new(0, 4, 1, CollisionMaterial.GetFlags(mat), mat),
+                new(0, 3, 5, CollisionMaterial.GetFlags(mat), mat),
+                new(1, 4, 2, CollisionMaterial.GetFlags(mat), mat),
+                new(3, 2, 4, CollisionMaterial.GetFlags(mat), mat),
+                new(3, 4, 5, CollisionMaterial.GetFlags(mat), mat),
+                new(0, 1, 2, CollisionMaterial.GetFlags(mat), mat),
+                new(0, 2, 3, CollisionMaterial.GetFlags(mat), mat)
+            ],
+            LocalBounds = new(new(4f, 0f, -8f), new(8f, 1.6f, 0f))
+        };
+        var rampMesh = new Mesh { MeshType = MeshType.FileMesh, LocalBounds = rampPart.LocalBounds };
+        rampMesh.Parts.Add(rampPart);
+        rampMesh.Instances.Add(new(5, Matrix4x3.Identity, rampPart.LocalBounds, mat, PrimitiveFlags.None, PrimitiveFlags.None));
+        scene.Meshes.Add("side-ramp", rampMesh);
+
+        var data = new GroundNavBuilder().Build("test-keep-direct-jump-no-wide-detour", scene, new());
+
+        try
+        {
+            Assert.True(data.GeneratedUpwardJumpLinkCount > 0, "Expected upward jump links over 1.6m step");
+
+            var planner = new GroundPlanner();
+            var path    = planner.Plan(data, LogicalLinkSet.Empty, new(new(-5f, 0.2f, -13f), new(-5f, 1.8f, 15f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Contains(path.Steps, step => step.Action == NavigationActionKind.Jump);
+            Assert.All(path.Steps, step => Assert.True(step.End.X <= 2f, $"Unexpected wide lateral detour to X={step.End.X:F2}"));
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundPlannerBypassesLongWideStaircaseBalustradeWithoutUndergroundCrossLayerSnap()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        // Main hall floor (Y=0) and 32m-long, 10m-wide staircase rising along +Z (Z: 0..32, Y: 0..12),
+        // with a narrow sloped balustrade along the right edge (X: -14.6..-13.0, +0.75m) exceeding 24m bridge walk,
+        // an upper landing turning right (-X), and an underground tunnel directly beneath the floor/stairs (Y=-5.5).
+        scene.Meshes.Add("hall-floor", CreateBoxMesh(MeshType.FileMesh, new(-20f, -0.5f, -32f), new(2f, 0f, 0f), mat));
+        scene.Meshes.Add("wide-stairs", CreateSlopedBoxZMesh(MeshType.FileMesh, -13f, -3f, 0f, 32f, 0f, 12f, 1.0f, mat));
+        scene.Meshes.Add("upper-landing", CreateBoxMesh(MeshType.FileMesh, new(-24f, 11.5f, 32f), new(-3f, 12f, 42f), mat));
+        scene.Meshes.Add("balustrade", CreateSlopedBoxZMesh(MeshType.FileMesh, -14.8f, -13.0f, 0f, 32f, 0.85f, 12.85f, 1.85f, mat));
+
+        // Underground ramp on far right (X: -24..-20, Z: -20..-4, Y: 0 -> -5.5) leading to tunnel under the stairs.
+        scene.Meshes.Add("underground-entry", CreateBoxMesh(MeshType.FileMesh, new(-24f, -0.5f, -28f), new(-20f, 0f, -20f), mat));
+        scene.Meshes.Add("underground-ramp", CreateRampZMesh(MeshType.FileMesh, -24f, -20f, -20f, -4f, 0f, -5.5f, mat));
+        scene.Meshes.Add("underground-tunnel", CreateBoxMesh(MeshType.FileMesh, new(-24f, -6.0f, -4f), new(-2f, -5.5f, 36f), mat));
+
+        var data = new GroundNavBuilder().Build("test-long-balustrade-underground", scene, new());
+
+        try
+        {
+            Assert.True(data.GeneratedUpwardJumpLinkCount > 0, "Expected auto upward jump links");
+
+            var planner = new GroundPlanner();
+            var target  = new Vector3(-20f, 12.2f, 37f);
+
+            foreach (var start in new[]
+                     {
+                         new Vector3(-5f,  0.2f, -28f),
+                         new Vector3(-15f, 0.2f, -14f)
+                     })
+            {
+                var path = planner.Plan(data, LogicalLinkSet.Empty, new(start, target));
+                Assert.Equal(PathfindStatus.Complete, path.Status);
+                Assert.DoesNotContain(path.Steps, s => s.Action is NavigationActionKind.Jump or NavigationActionKind.Drop);
+                AssertStepChainContinuous(path.Steps);
+                Assert.All(path.Steps, s => Assert.True(s.End.Y >= -0.25f, $"Path unexpectedly dipped into underground layer: {s.End}"));
+            }
+
+            // Starting down inside the underground tunnel must walk out via the ramp and up the stairs continuously.
+            var fromUnderground = planner.Plan(data, LogicalLinkSet.Empty, new(new(-12f, -5.3f, 8f), target));
+            Assert.Equal(PathfindStatus.Complete, fromUnderground.Status);
+            AssertStepChainContinuous(fromUnderground.Steps);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundPlannerLocalRefinementDoesNotSnapIsolatedUpperDeckAnchorIntoUndergroundRoom()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        // Lower floor Y=0 (X: -22..0), upper deck Y=1.45 (X: 0..24) reachable ONLY via auto jump at X=0,
+        // while an underground room at Y=-4.0 sits directly beneath the upper deck (connected to lower floor via side ramp).
+        scene.Meshes.Add("lower", CreateBoxMesh(MeshType.FileMesh, new(-22f, -0.5f, -5f), new(0f, 0f, 5f), mat));
+        scene.Meshes.Add("upper", CreateBoxMesh(MeshType.FileMesh, new(0f, 0.9f, -5f), new(24f, 1.45f, 5f), mat));
+        scene.Meshes.Add("side-pad", CreateBoxMesh(MeshType.FileMesh, new(-12f, -0.5f, 5f), new(-8f, 0f, 9f), mat));
+        scene.Meshes.Add("basement-ramp", CreateRampMesh(MeshType.FileMesh, -8f, 2f, 5f, 9f, 0f, -4.0f, mat));
+        scene.Meshes.Add("basement", CreateBoxMesh(MeshType.FileMesh, new(2f, -4.5f, -5f), new(24f, -4.0f, 9f), mat));
+
+        var data = new GroundNavBuilder().Build("test-isolated-deck-over-basement", scene, new());
+
+        try
+        {
+            var path = new GroundPlanner().Plan(data, LogicalLinkSet.Empty, new(new(-19f, 0.2f, 0f), new(21f, 1.65f, 0f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Contains(path.Steps, s => s.Action == NavigationActionKind.Jump);
+            AssertStepChainContinuous(path.Steps);
+            Assert.All(path.Steps, s => Assert.True(s.End.Y >= -0.25f, $"Anchor snapped into basement: {s.End}"));
+            Assert.True(path.FinalDestination.Y >= 1.35f);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundPlannerRejectsOverHeightPostSnapAutoUpwardJumpAndWalksSwitchbackLanding()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        // Switchback stairs with adjacent flights (Z: 0..7 and Z: 7..14) and a far U-turn landing (detour >20m)
+        // so A* strongly prefers jumping across the Z=7 stairwell step unless the post-snap ΔY exceeds safe limits.
+        scene.Meshes.Add("lower-deck", CreateBoxMesh(MeshType.FileMesh, new(-30f, -0.5f, -4f), new(0f, 0f, 7f), mat));
+        scene.Meshes.Add("side-ramp", CreateSlopedBoxZMesh(MeshType.FileMesh, -29f, -24f, 1f, 7f, 0f, 1.45f, 1.0f, mat));
+        scene.Meshes.Add("upper-deck", CreateBoxMesh(MeshType.FileMesh, new(-30f, -0.5f, 7f), new(0f, 1.45f, 14f), mat));
+
+        var data = new GroundNavBuilder().Build("test-switchback-overheight-jump", scene, new());
+
+        try
+        {
+            var planner = new GroundPlanner();
+
+            // Baseline before post-snap inflation: at X=-4 (far from X=-27.5 ramp), direct 1.45m jump is taken.
+            var before = planner.Plan(data, LogicalLinkSet.Empty, new(new(-4f, 0.2f, 2f), new(-4f, 1.65f, 12f)));
+            Assert.Equal(PathfindStatus.Complete, before.Status);
+            Assert.Contains(before.Steps, s => s.Action == NavigationActionKind.Jump);
+
+            // Simulate Detour sloped-polygon endpoint snapping inflating ΔY to +1.80m
+            // (reproducing Mare Lamentorum #09 Jump: (-50.94,-78.21,-370.12) -> (-50.94,-76.41,-367.88), ΔY=+1.80m).
+            var inflatedCount = 0;
+
+            for (var t = 0; t < data.Mesh.GetMaxTiles(); ++t)
+            {
+                var tile = data.Mesh.GetTile(t);
+
+                if (tile?.data?.polys == null)
+                    continue;
+
+                for (var p = 0; p < tile.data.header.polyCount; ++p)
+                {
+                    var poly = tile.data.polys[p];
+
+                    if (poly.GetPolyType() == DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION &&
+                        (NavmeshArea)poly.GetArea() == NavmeshArea.GeneratedUpwardJump   &&
+                        poly.vertCount >= 2)
+                    {
+                        var v0Y = tile.data.verts[(poly.verts[0] * 3) + 1];
+                        tile.data.verts[(poly.verts[1] * 3) + 1] = v0Y + 1.80f;
+                        inflatedCount++;
+                    }
+                }
+            }
+
+            Assert.True(inflatedCount > 0, "Expected upward jump links across stairwell step");
+
+            var after = planner.Plan(data, LogicalLinkSet.Empty, new(new(-4f, 0.2f, 2f), new(-4f, 1.65f, 12f)));
+            Assert.Equal(PathfindStatus.Complete, after.Status);
+            Assert.DoesNotContain(after.Steps, s => s.Action == NavigationActionKind.Jump);
+            AssertStepChainContinuous(after.Steps);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    private static void AssertStepChainContinuous
+    (
+        IReadOnlyList<NavigationStep> steps
+    )
+    {
+        for (var i = 0; i < steps.Count - 1; ++i)
+        {
+            var gap = Vector3.Distance(steps[i].End, steps[i + 1].Start);
+            Assert.True(gap <= 1e-3f, $"Expected continuous step chain at {i}->{i + 1}, got End={steps[i].End} vs Start={steps[i + 1].Start} (gap={gap:F4}m)");
+        }
+    }
 }

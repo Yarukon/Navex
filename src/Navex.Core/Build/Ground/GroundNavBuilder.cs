@@ -963,6 +963,8 @@ public sealed class GroundNavBuilder : IGroundBuilder
             );
         }
 
+        var forceWalkableSpans = CollectForceWalkableSpans(chf);
+
         RcAreas.ErodeWalkableAreaWithSphere
         (
             telemetry,
@@ -974,6 +976,12 @@ public sealed class GroundNavBuilder : IGroundBuilder
             chf
         );
 
+        if (forceWalkableSpans != null)
+        {
+            for (var i = 0; i < forceWalkableSpans.Count; ++i)
+                chf.areas[forceWalkableSpans[i].SpanIndex] = (int)NavmeshArea.Ground;
+        }
+
         if (options.ClassifyUnlandableGround)
             UnlandableGroundClassifier.MarkAreas(CollectionsMarshal.AsSpan(jobs), chf);
 
@@ -983,6 +991,9 @@ public sealed class GroundNavBuilder : IGroundBuilder
 
         RcRegions.BuildDistanceField(telemetry, chf);
         RcRegions.BuildRegions(telemetry, chf, REGION_MIN_AREA, REGION_MERGE_AREA, scratch.WatershedWorkspace);
+
+        if (forceWalkableSpans != null)
+            RestoreSmallForceWalkableRegions(chf, forceWalkableSpans);
         var t4           = Stopwatch.GetTimestamp();
         var regionsTicks = t4 - t3;
 
@@ -1351,6 +1362,134 @@ public sealed class GroundNavBuilder : IGroundBuilder
         chf.areas = areas;
     }
 
+    private static List<(int X, int Z, int SpanIndex)>? CollectForceWalkableSpans
+    (
+        RcCompactHeightfield chf
+    )
+    {
+        List<(int X, int Z, int SpanIndex)>? list  = null;
+        var                                  w     = chf.width;
+        var                                  h     = chf.height;
+        var                                  cells = chf.cells;
+        var                                  areas = chf.areas;
+
+        for (var z = 0; z < h; ++z)
+        {
+            var rowBase = z * w;
+
+            for (var x = 0; x < w; ++x)
+            {
+                ref readonly var cell         = ref cells[rowBase + x];
+                var              maxSpanIndex = cell.index + cell.count;
+
+                for (var spanIndex = cell.index; spanIndex < maxSpanIndex; ++spanIndex)
+                {
+                    if (areas[spanIndex] != GroundRasterizer.FORCE_WALKABLE_AREA)
+                        continue;
+
+                    list ??= [];
+                    list.Add((x, z, spanIndex));
+                }
+            }
+        }
+
+        return list;
+    }
+
+    private static void RestoreSmallForceWalkableRegions
+    (
+        RcCompactHeightfield               chf,
+        List<(int X, int Z, int SpanIndex)> seeds
+    )
+    {
+        var                                  w            = chf.width;
+        var                                  h            = chf.height;
+        var                                  border       = chf.borderSize;
+        var                                  nextRegionId = chf.maxRegions;
+        var                                  cells        = chf.cells;
+        var                                  spans        = chf.spans;
+        var                                  areas        = chf.areas;
+        Queue<(int X, int Z, int SpanIndex)>? queue       = null;
+        HashSet<int>?                        usedColumns  = null;
+
+        for (var i = 0; i < seeds.Count; ++i)
+        {
+            var (sx, sz, sIdx) = seeds[i];
+
+            if (sx < border || sx >= w - border || sz < border || sz >= h - border)
+                continue;
+
+            if (spans[sIdx].reg != 0)
+                continue;
+
+            var targetArea = areas[sIdx];
+
+            if (targetArea == RcRecast.RC_NULL_AREA)
+                continue;
+
+            var regId = ++nextRegionId;
+            queue       ??= new();
+            usedColumns ??= new();
+            queue.Clear();
+            usedColumns.Clear();
+
+            SetRegion(spans, sIdx, regId);
+            usedColumns.Add(sx + (sz * w));
+            queue.Enqueue((sx, sz, sIdx));
+
+            while (queue.Count > 0)
+            {
+                var (x, z, spanIdx) = queue.Dequeue();
+                ref readonly var span = ref spans[spanIdx];
+
+                for (var dir = 0; dir < 4; ++dir)
+                {
+                    var con = RcRecast.GetCon(in span, dir);
+
+                    if (con == RcRecast.RC_NOT_CONNECTED)
+                        continue;
+
+                    var (dx, dz) = dir switch
+                    {
+                        0 => (-1, 0),
+                        1 => (0, 1),
+                        2 => (1, 0),
+                        _ => (0, -1)
+                    };
+                    var nx = x + dx;
+                    var nz = z + dz;
+
+                    if (nx < border || nx >= w - border || nz < border || nz >= h - border)
+                        continue;
+
+                    var col  = nx + (nz * w);
+                    var nIdx = cells[col].index + con;
+
+                    if (spans[nIdx].reg != 0 || areas[nIdx] != targetArea || !usedColumns.Add(col))
+                        continue;
+
+                    SetRegion(spans, nIdx, regId);
+                    queue.Enqueue((nx, nz, nIdx));
+                }
+            }
+        }
+
+        chf.maxRegions = nextRegionId;
+
+        static void SetRegion(RcCompactSpan[] spans, int index, int reg)
+        {
+            ref readonly var current = ref spans[index];
+            var builder = new RcCompactSpanBuilder
+            {
+                y   = current.y,
+                reg = reg,
+                con = current.con,
+                h   = current.h
+            };
+            spans[index] = new(in builder);
+        }
+    }
+
     private static void FilterSlopeAwareLedgeSpans
     (
         int           walkableHeight,
@@ -1374,7 +1513,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
             {
                 ref var span = ref pool.Span(spanIndex);
 
-                if (span.area == RcRecast.RC_NULL_AREA)
+                if (span.area is RcRecast.RC_NULL_AREA or GroundRasterizer.FORCE_WALKABLE_AREA)
                     continue;
 
                 var isWallFlush = span.area == GroundRasterizer.GROUND_WITH_WALL_AREA;

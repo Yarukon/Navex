@@ -9,11 +9,12 @@ namespace Navex.Editor.Draft;
 
 internal sealed class CustomizationPreviewBuilder
 (
-    IGroundBuilder              groundBuilder,
-    IFlightBuilder              flightBuilder,
-    INavmeshCustomizationSource customizationSource,
-    IDataManager                dataManager,
-    IPluginLog                  log
+    IGroundBuilder               groundBuilder,
+    IFlightBuilder               flightBuilder,
+    INavmeshCustomizationSource  customizationSource,
+    LayoutClientPathRuleProvider clientPathRuleProvider,
+    IDataManager                 dataManager,
+    IPluginLog                   log
 )
     : IDisposable
 {
@@ -95,13 +96,14 @@ internal sealed class CustomizationPreviewBuilder
                 if (mode is Operation.Extract or Operation.Original)
                     return new Result(mode, extractor, null, null);
 
-                var links = NavDataLoader.BuildLogicalLinks(customization);
-
                 if (mode == Operation.Import)
                 {
-                    var imported = CustomizationDraftSeedBuilder.Capture(scene, extractor, customization, links, customizationSource, dataManager, token);
+                    var manualLinks = NavDataLoader.BuildLogicalLinks(customization);
+                    var imported    = CustomizationDraftSeedBuilder.Capture(scene, extractor, customization, manualLinks, customizationSource, dataManager, token);
                     return new Result(mode, extractor, null, imported);
                 }
+
+                var links = NavDataLoader.BuildLogicalLinks(scene, customization, clientPathRuleProvider.GetRules(), log);
 
                 var key           = $"editor-{scene.TerritoryID}-{Guid.NewGuid():N}";
                 var groundOptions = NavDataLoader.CreateGroundOptions(scene, customization);

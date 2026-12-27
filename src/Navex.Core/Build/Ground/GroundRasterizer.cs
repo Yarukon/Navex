@@ -12,6 +12,8 @@ internal static class GroundRasterizer
 {
     internal const int STEEP_WALL_AREA = 60;
 
+    internal const int FORCE_WALKABLE_AREA = 41;
+
     internal const int GROUND_WITH_WALL_AREA = 61;
 
     internal const int WALL_ABOVE_GROUND_AREA = 62;
@@ -176,7 +178,9 @@ internal static class GroundRasterizer
         }
 
         if (flags.HasFlag(PrimitiveFlags.ForceWalkable))
-            return (int)NavmeshArea.Ground;
+            return crossY > 0f ?
+                       FORCE_WALKABLE_AREA :
+                       RcRecast.RC_NULL_AREA;
 
         if (crossY * crossY < walkableNormalThresholdSq * lenSq)
             return STEEP_WALL_AREA;
@@ -974,6 +978,9 @@ internal static class GroundRasterizer
         if (diff < -walkableClimbVoxels)
             return areaB;
 
+        if (areaA == FORCE_WALKABLE_AREA || areaB == FORCE_WALKABLE_AREA)
+            return FORCE_WALKABLE_AREA;
+
         var hasGround = areaA is (int)NavmeshArea.Ground or GROUND_WITH_WALL_AREA or WALL_ABOVE_GROUND_AREA ||
                         areaB is (int)NavmeshArea.Ground or GROUND_WITH_WALL_AREA or WALL_ABOVE_GROUND_AREA;
         var hasWall   = areaA is STEEP_WALL_AREA or GROUND_WITH_WALL_AREA or WALL_ABOVE_GROUND_AREA ||
@@ -1030,6 +1037,7 @@ internal static class GroundRasterizer
     ) =>
         areaId switch
         {
+            FORCE_WALKABLE_AREA                                                        => 3,
             (int)NavmeshArea.Ground or GROUND_WITH_WALL_AREA or WALL_ABOVE_GROUND_AREA => 2,
             (int)NavmeshArea.Water                                                     => 1,
             RcRecast.RC_NULL_AREA or STEEP_WALL_AREA                                   => 0,

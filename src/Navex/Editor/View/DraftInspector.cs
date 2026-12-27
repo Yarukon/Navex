@@ -111,6 +111,18 @@ internal sealed class DraftInspector
             if (!Visible(target, field.Name))
                 continue;
 
+            if (target is DraftSceneColliderInsertion { Kind: Shape.WalkableFloor or Shape.Wall or Shape.OrientedBox or Shape.Ramp } orientedShape)
+            {
+                if (field.Name == "Max")
+                    continue;
+
+                if (field.Name == "Min")
+                {
+                    DrawOrientedBounds(document, orientedShape, world, filter);
+                    continue;
+                }
+            }
+
             var name = field.Name.EndsWith("Override", StringComparison.Ordinal) ?
                            field.Name[..^8] :
                            field.Name;
@@ -219,6 +231,164 @@ internal sealed class DraftInspector
         ImGui.PopID();
     }
 
+    private void DrawOrientedBounds
+    (
+        DraftDocument               document,
+        DraftSceneColliderInsertion shape,
+        WorldEditor                 world,
+        string                      filter
+    )
+    {
+        var boundsMin = Vector3.Min(shape.Min, shape.Max);
+        var boundsMax = Vector3.Max(shape.Min, shape.Max);
+        var center    = (boundsMin + boundsMax) * 0.5f;
+        var size      = boundsMax - boundsMin;
+
+        bool MatchesFilter(string title, string[] tokens) =>
+            string.IsNullOrEmpty(filter)                               ||
+            title.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+            tokens.Any(t => t.Contains(filter, StringComparison.OrdinalIgnoreCase));
+
+        void ApplyCenterAndSize(Vector3 nextCenter, Vector3 nextSize)
+        {
+            var clamped = shape.Kind switch
+            {
+                Shape.WalkableFloor => new Vector3(Math.Max(nextSize.X, 0.1f), 0f, Math.Max(nextSize.Z, 0.1f)),
+                Shape.Wall          => new Vector3(Math.Max(nextSize.X, 0.01f), Math.Max(nextSize.Y, 0.01f), 0f),
+                _                   => Vector3.Max(nextSize, new Vector3(0.01f))
+            };
+            var half = clamped * 0.5f;
+            shape.Min = nextCenter - half;
+            shape.Max = nextCenter + half;
+        }
+
+        if (MatchesFilter("中心坐标", ["Center", "Min", "Max", "X", "Y", "Z"]))
+        {
+            ImGui.PushID("OrientedCenter");
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted("中心坐标");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Center (X, Y, Z)");
+
+            ImGui.SameLine();
+            if (ImGui.SmallButton("拾取"))
+            {
+                world.Pick
+                (
+                    "中心坐标",
+                    point =>
+                    {
+                        var curMin  = Vector3.Min(shape.Min, shape.Max);
+                        var curMax  = Vector3.Max(shape.Min, shape.Max);
+                        var curSize = curMax - curMin;
+                        document.Edit();
+                        ApplyCenterAndSize(point, curSize);
+                    }
+                );
+            }
+
+            ImGui.SameLine();
+            if (ImGui.SmallButton("当前位置"))
+            {
+                center = worldState.ReferencePosition;
+                document.Edit();
+                ApplyCenterAndSize(center, size);
+            }
+
+            ImGui.PushItemWidth(-1);
+            if (ImGui.DragFloat3("##value", ref center, 0.05f) &&
+                float.IsFinite(center.LengthSquared()))
+            {
+                if (!ImGui.IsAnyItemActive())
+                    document.EndGesture();
+                document.Edit((shape, "OrientedCenter"));
+                ApplyCenterAndSize(center, size);
+            }
+
+            ImGui.PopItemWidth();
+            ImGui.PopID();
+        }
+
+        switch (shape.Kind)
+        {
+            case Shape.WalkableFloor:
+                if (MatchesFilter("尺寸 (长 X, 宽 Z)", ["Size", "Width", "Length", "Min", "Max", "XZ"]))
+                {
+                    ImGui.PushID("OrientedSizeXZ");
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted("尺寸 (长 X, 宽 Z)");
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("局部尺寸：X 为沿朝向长度，Z 为横向宽度");
+
+                    var sizeXZ = new Vector2(Math.Max(size.X, 0.1f), Math.Max(size.Z, 0.1f));
+                    ImGui.PushItemWidth(-1);
+                    if (ImGui.DragFloat2("##value", ref sizeXZ, 0.05f, 0.1f, 10000f) &&
+                        float.IsFinite(sizeXZ.LengthSquared()))
+                    {
+                        if (!ImGui.IsAnyItemActive())
+                            document.EndGesture();
+                        document.Edit((shape, "OrientedSize"));
+                        ApplyCenterAndSize(center, new(sizeXZ.X, 0f, sizeXZ.Y));
+                    }
+
+                    ImGui.PopItemWidth();
+                    ImGui.PopID();
+                }
+
+                break;
+            case Shape.Wall:
+                if (MatchesFilter("尺寸 (宽 X, 高 Y)", ["Size", "Width", "Height", "Min", "Max", "XY"]))
+                {
+                    ImGui.PushID("OrientedSizeXY");
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted("尺寸 (宽 X, 高 Y)");
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("局部尺寸：X 为墙宽，Y 为墙高");
+
+                    var sizeXY = new Vector2(Math.Max(size.X, 0.01f), Math.Max(size.Y, 0.01f));
+                    ImGui.PushItemWidth(-1);
+                    if (ImGui.DragFloat2("##value", ref sizeXY, 0.05f, 0.01f, 10000f) &&
+                        float.IsFinite(sizeXY.LengthSquared()))
+                    {
+                        if (!ImGui.IsAnyItemActive())
+                            document.EndGesture();
+                        document.Edit((shape, "OrientedSize"));
+                        ApplyCenterAndSize(center, new(sizeXY.X, sizeXY.Y, 0f));
+                    }
+
+                    ImGui.PopItemWidth();
+                    ImGui.PopID();
+                }
+
+                break;
+            default:
+                if (MatchesFilter("尺寸 (长 X, 高 Y, 宽 Z)", ["Size", "Width", "Height", "Length", "Min", "Max", "XYZ"]))
+                {
+                    ImGui.PushID("OrientedSizeXYZ");
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted("尺寸 (长 X, 高 Y, 宽 Z)");
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("局部尺寸：X 为沿朝向长度，Y 为高度，Z 为横向宽度");
+
+                    var sizeXYZ = Vector3.Max(size, new Vector3(0.01f));
+                    ImGui.PushItemWidth(-1);
+                    if (ImGui.DragFloat3("##value", ref sizeXYZ, 0.05f, 0.01f, 10000f) &&
+                        float.IsFinite(sizeXYZ.LengthSquared()))
+                    {
+                        if (!ImGui.IsAnyItemActive())
+                            document.EndGesture();
+                        document.Edit((shape, "OrientedSize"));
+                        ApplyCenterAndSize(center, sizeXYZ);
+                    }
+
+                    ImGui.PopItemWidth();
+                    ImGui.PopID();
+                }
+
+                break;
+        }
+    }
+
     private object EditValue(FieldInfo field, object value)
     {
         const string CONTROL = "##value";
@@ -247,7 +417,8 @@ internal sealed class DraftInspector
                     return parsed;
                 break;
             case float scalar:
-                if (ImGui.DragFloat(CONTROL, ref scalar, 0.01f) &&
+                var speed = field.Name == "RotationDegrees" ? 0.5f : 0.01f;
+                if (ImGui.DragFloat(CONTROL, ref scalar, speed) &&
                     float.IsFinite(scalar))
                     return scalar;
                 break;

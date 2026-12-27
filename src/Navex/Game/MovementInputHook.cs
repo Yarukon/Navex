@@ -24,6 +24,10 @@ public sealed unsafe class MovementInputHook : IDisposable
 
     private const int TARGET_SYSTEM_LOCK_FLAGS_OFFSET = 0x134;
 
+    // Verified from ffxiv_dx11_7_59.exe (sub_1418276B0 / sub_14182A890):
+    // hold-to-walk flag on PlayerMoveControllerWalk (next to WALK_ANALOG_MODE_OFFSET = 0x124).
+    private const int HOLD_WALK_FLAG_OFFSET = 0x12A;
+
     private delegate bool RMIWalkIsInputEnabled
     (
         void* self
@@ -80,6 +84,7 @@ public sealed unsafe class MovementInputHook : IDisposable
             }
             else
             {
+                ForceWalk          = false;
                 UserInput          = false;
                 NativeInputAllowed = true;
                 rmiWalkHook.Disable();
@@ -91,6 +96,7 @@ public sealed unsafe class MovementInputHook : IDisposable
     public bool    IgnoreUserInput      { get; set; }
     public bool    AllowVerticalControl { get; set; } = true;
     public bool    EnableFacingAlign    { get; set; }
+    public bool    ForceWalk            { get; set; }
     public Vector3 DesiredPosition      { get; set; }
     public Angle   DesiredFacing        { get; set; }
     public float   Precision            { get; set; } = 0.01f;
@@ -148,17 +154,29 @@ public sealed unsafe class MovementInputHook : IDisposable
                      *sumForward  != 0f ||
                      *sumTurnLeft != 0f);
 
-        if (movementAllowed                 &&
-            (IgnoreUserInput || !UserInput) &&
-            DirectionToDestination(self) is { } relDir)
-        {
-            var dir = relDir.ToDirection();
-            *sumLeft              = dir.X;
-            *sumForward           = dir.Y;
-            *haveBackwardOrStrafe = 0;
-        }
+        var snapAnglePending = *((byte*)self + GameControlService.WALK_SNAP_ANGLE_FLAG_OFFSET) != 0;
 
         if (movementAllowed &&
+            (IgnoreUserInput || !UserInput))
+        {
+            // Keep camera-orientation mode from overriding walk+0x2C right after RMIWalk returns.
+            if (snapAnglePending)
+                *((byte*)self + IS_CAMERA_ORIENTATION_ACTIVE_OFFSET) = 0;
+
+            if (DirectionToDestination(self) is { } relDir)
+            {
+                var dir = relDir.ToDirection();
+                *sumLeft              = dir.X;
+                *sumForward           = dir.Y;
+                *haveBackwardOrStrafe = 0;
+
+                if (ForceWalk)
+                    *((byte*)self + HOLD_WALK_FLAG_OFFSET) = 1;
+            }
+        }
+
+        if (movementAllowed   &&
+            !snapAnglePending &&
             (IgnoreUserInput ||
              *sumTurnLeft == 0f) &&
             ResolveFacingTurnInput() is { } turnInput)

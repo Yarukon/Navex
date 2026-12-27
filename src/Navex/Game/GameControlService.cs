@@ -5,6 +5,7 @@ using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using FFXIVClientStructs.FFXIV.Client.UI;
+using Navex.Core.Geometry;
 using Navex.Core.World;
 
 namespace Navex.Game;
@@ -15,11 +16,23 @@ public sealed unsafe class GameControlService
 
     private const int MOVE_CONTROLLER_WALK_OFFSET = 0x10;
 
+    private const int WALK_SNAP_ANGLE_RAD_OFFSET = 0x2C;
+
     private const int WALK_CURRENT_SPEED_OFFSET = 0x44;
+
+    private const int WALK_MOVE_CONTROL_ROW_OFFSET = 0x50;
 
     private const int WALK_BASE_MOVE_SPEED_OFFSET = 0x58;
 
+    public const int WALK_SNAP_ANGLE_FLAG_OFFSET = 0x123;
+
+    private const int WALK_ANALOG_MODE_OFFSET = 0x124;
+
+    private const int PLAYER_CONTROLLER_FLY_ACTIVE_OFFSET = 0x1B6;
+
     private const int CONTROL_MODE_OFFSET = 0x585;
+
+    private const int IS_WALKING_OFFSET = 0x587;
 
     private const int MOVE_CONTROLLER_OFFSET = 0x1F0;
 
@@ -56,6 +69,13 @@ public sealed unsafe class GameControlService
         nint control
     );
 
+    private delegate float GetTargetMoveSpeedDelegate
+    (
+        nint moveControllerWalk,
+        byte isWalking,
+        int  moveDirection
+    );
+
     [Signature("48 83 EC ?? E8 ?? ?? ?? ?? 85 C0 74 ?? 32 C0")]
     private readonly TryStartFlightDelegate tryStartFlight = null!;
 
@@ -76,6 +96,9 @@ public sealed unsafe class GameControlService
 
     [Signature("40 53 48 83 EC ?? 48 8B D9 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 75 ?? E8")]
     private readonly IsControlMovementBlockedDelegate isControlMovementBlocked = null!;
+
+    [Signature("48 83 EC ?? 80 B9 ?? ?? ?? ?? 00 0F 84 ?? ?? ?? ?? 48 63 15 ?? ?? ?? ?? F3 0F 10 15", Fallibility = Fallibility.Fallible)]
+    private readonly GetTargetMoveSpeedDelegate? getTargetMoveSpeed = null;
 
     private readonly ICondition condition;
 
@@ -272,6 +295,113 @@ public sealed unsafe class GameControlService
                speed > 0.5f ?
                    speed :
                    WorldCharacterPhysics.MOVE_SPEED;
+    }
+
+    public bool IsWalking()
+    {
+        var control = Control.Instance();
+        return control != null &&
+               *(byte*)((nint)control + PLAYER_CONTROLLER_OFFSET + IS_WALKING_OFFSET) != 0;
+    }
+
+    public float GetEffectiveMaxMoveSpeed()
+    {
+        var control = Control.Instance();
+
+        if (control != null &&
+            getTargetMoveSpeed != null)
+        {
+            var walkPtr = (nint)control + PLAYER_CONTROLLER_OFFSET + MOVE_CONTROLLER_WALK_OFFSET;
+
+            if (*(byte*)(walkPtr + WALK_ANALOG_MODE_OFFSET) == 0)
+            {
+                var speed = getTargetMoveSpeed(walkPtr, IsWalking() ? (byte)1 : (byte)0, 1);
+
+                if (float.IsFinite(speed) &&
+                    speed >= 0.5f         &&
+                    speed <= 30f)
+                    return speed;
+            }
+        }
+
+        return GetBaseMoveSpeed();
+    }
+
+    public float GetGroundAcceleration()
+    {
+        var control = Control.Instance();
+
+        if (control != null)
+        {
+            var walkPtr = (nint)control + PLAYER_CONTROLLER_OFFSET + MOVE_CONTROLLER_WALK_OFFSET;
+            var rowPtr  = *(nint*)(walkPtr + WALK_MOVE_CONTROL_ROW_OFFSET);
+
+            if (rowPtr != 0)
+            {
+                var accel = *(float*)(rowPtr + (IsWalking() ? 4 : 0));
+
+                if (float.IsFinite(accel) &&
+                    accel >= 2f           &&
+                    accel <= 100f)
+                    return accel;
+            }
+        }
+
+        return condition[ConditionFlag.Mounted] ?
+                   WorldCharacterPhysics.MOUNT_ACCELERATION :
+                   (IsWalking() ?
+                        WorldCharacterPhysics.WALK_ACCELERATION :
+                        WorldCharacterPhysics.GROUND_ACCELERATION);
+    }
+
+    public bool TryRequestWalkSnapAngle
+    (
+        Angle desiredFacing,
+        float minDeltaRad = 0.005f
+    )
+    {
+        var control     = Control.Instance();
+        var localPlayer = Control.GetLocalPlayer();
+
+        if (control     == null ||
+            localPlayer == null ||
+            IsFlying()          ||
+            IsDiving()          ||
+            IsMidAirJump()      ||
+            !CanPlayerMove())
+            return false;
+
+        var playerController = (nint)control + PLAYER_CONTROLLER_OFFSET;
+
+        if (*(byte*)(playerController + PLAYER_CONTROLLER_FLY_ACTIVE_OFFSET) != 0 ||
+            *(byte*)(playerController + CONTROL_MODE_OFFSET)                 != 0)
+            return false;
+
+        var normalized = desiredFacing.Normalized();
+
+        if (!float.IsFinite(normalized.Rad))
+            return false;
+
+        var delta = (normalized - new Angle(localPlayer->Rotation)).Normalized().Rad;
+
+        if (MathF.Abs(delta) <= MathF.Max(0.0015f, minDeltaRad))
+            return true;
+
+        var walkPtr = playerController + MOVE_CONTROLLER_WALK_OFFSET;
+        *(float*)(walkPtr + WALK_SNAP_ANGLE_RAD_OFFSET) = normalized.Rad;
+        *(byte*)(walkPtr + WALK_SNAP_ANGLE_FLAG_OFFSET) = 1;
+        return true;
+    }
+
+    public void ClearWalkSnapAngle()
+    {
+        var control = Control.Instance();
+
+        if (control == null)
+            return;
+
+        var walkPtr = (nint)control + PLAYER_CONTROLLER_OFFSET + MOVE_CONTROLLER_WALK_OFFSET;
+        *(byte*)(walkPtr + WALK_SNAP_ANGLE_FLAG_OFFSET) = 0;
     }
 
     public void ExecuteJump()

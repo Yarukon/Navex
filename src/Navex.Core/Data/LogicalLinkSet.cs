@@ -21,7 +21,7 @@ public sealed class LogicalLinkSet
         Links = [.. links];
         HasHeuristicSensitiveLinks = Links.Any
         (link =>
-             link.IsZeroDistanceCost || link.Kind is LogicalLinkKind.Teleport or LogicalLinkKind.ClientPath
+             link.DistanceScale < 1f || link.Kind is LogicalLinkKind.Teleport or LogicalLinkKind.ClientPath
         );
     }
 

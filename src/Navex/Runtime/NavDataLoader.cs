@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Dalamud.Plugin.Services;
 using Navex.Core.Build;
 using Navex.Core.Build.Abstractions;
+using Navex.Core.Build.Ground;
 using Navex.Core.Build.Ground.Enums;
 using Navex.Core.Data;
 using Navex.Core.Data.Ground;
@@ -15,17 +16,18 @@ namespace Navex.Runtime;
 
 public sealed class NavDataLoader
 (
-    PluginConfigStore           configStore,
-    GameLayoutService           layoutService,
-    GameWorldState              worldState,
-    NavDataStore                dataStore,
-    NavCacheStore               cacheStore,
-    WorkerBuildClient           workerClient,
-    NavigationService           navigationService,
-    INavmeshCustomizationSource customizationSource,
-    IFramework                  framework,
-    IDataManager                dataManager,
-    IPluginLog                  log
+    PluginConfigStore            configStore,
+    GameLayoutService            layoutService,
+    GameWorldState               worldState,
+    LayoutClientPathRuleProvider clientPathRuleProvider,
+    NavDataStore                 dataStore,
+    NavCacheStore                cacheStore,
+    WorkerBuildClient            workerClient,
+    NavigationService            navigationService,
+    INavmeshCustomizationSource  customizationSource,
+    IFramework                   framework,
+    IDataManager                 dataManager,
+    IPluginLog                   log
 ) : IDisposable
 {
     private readonly Lock stateLock = new();
@@ -161,7 +163,7 @@ public sealed class NavDataLoader
             var customization   = customizationSource.ResolveForScene(scene);
             var groundOptions   = CreateGroundOptions(scene, customization);
             var groundSig       = groundOptions.ComputeBuildSignature();
-            var links           = BuildLogicalLinks(customization);
+            var links           = BuildLogicalLinks(scene, customization, clientPathRuleProvider.GetRules(), log);
             var groundFile      = cacheStore.GetGroundCacheFile(cacheKey);
             var flightSupported = customization.IsFlyingSupported(scene);
 
@@ -504,12 +506,45 @@ public sealed class NavDataLoader
         NavmeshCustomization customization
     )
     {
+        var manualLinks = BuildManualLogicalLinks(customization);
+        return manualLinks.Count == 0 ?
+                   LogicalLinkSet.Empty :
+                   new(manualLinks);
+    }
+
+    internal static LogicalLinkSet BuildLogicalLinks
+    (
+        SceneDefinition          scene,
+        NavmeshCustomization     customization,
+        LayoutClientPathRuleSet? clientPathRules = null,
+        IPluginLog?              log             = null
+    )
+    {
+        var links     = BuildManualLogicalLinks(customization);
+        var autoLinks = ClientPathLinkResolver.Resolve(scene.ToClientPathSceneData(), clientPathRules ?? LayoutClientPathRuleSet.Empty, links);
+
+        if (autoLinks.Count > 0)
+        {
+            links.AddRange(autoLinks);
+            log?.Debug($"[NavDataLoader] 自动解析 ClientPath 逻辑连接: {autoLinks.Count} 条 (Territory={scene.TerritoryID}, IntendedUse={scene.TerritoryIntendedUse})");
+        }
+
+        return links.Count == 0 ?
+                   LogicalLinkSet.Empty :
+                   new(links);
+    }
+
+    private static List<LogicalLink> BuildManualLogicalLinks
+    (
+        NavmeshCustomization customization
+    )
+    {
         var builder = new OffMeshConnectionBuilder();
         customization.CustomizeOffMeshConnections(builder);
         var built = builder.Build();
 
         if (built.Count == 0)
-            return LogicalLinkSet.Empty;
+            return [];
 
         var links = new List<LogicalLink>(built.Count);
 
@@ -521,12 +556,25 @@ public sealed class NavDataLoader
                 NavmeshOffMeshKind.ClientPath          => LogicalLinkKind.ClientPath,
                 NavmeshOffMeshKind.GeneratedDropDown   => LogicalLinkKind.Drop,
                 NavmeshOffMeshKind.GeneratedUpwardJump => LogicalLinkKind.Jump,
-                _                                      => LogicalLinkKind.Shortcut
+                _ => (NavmeshArea)conn.Area switch
+                {
+                    NavmeshArea.Teleport            => LogicalLinkKind.Teleport,
+                    NavmeshArea.ClientPath          => LogicalLinkKind.ClientPath,
+                    NavmeshArea.GeneratedDropDown   => LogicalLinkKind.Drop,
+                    NavmeshArea.GeneratedUpwardJump => LogicalLinkKind.Jump,
+                    _                               => LogicalLinkKind.Shortcut
+                }
             };
 
-            var distanceScale = kind is LogicalLinkKind.Teleport or LogicalLinkKind.ClientPath ?
-                                    0f :
-                                    1f;
+            var defaultDistanceScale = kind is LogicalLinkKind.Teleport or LogicalLinkKind.ClientPath ?
+                                           0f :
+                                           1f;
+            var distanceScale = conn.TraversalProfile is { } profile ?
+                                    MathF.Max(0f, profile.DistanceScale) :
+                                    defaultDistanceScale;
+            var fixedPenalty = conn.TraversalProfile is { } penaltyProfile ?
+                                   MathF.Max(0f, penaltyProfile.FixedPenalty) :
+                                   0.5f;
 
             links.Add
             (
@@ -538,12 +586,12 @@ public sealed class NavDataLoader
                     kind,
                     conn.Bidirectional,
                     distanceScale,
-                    0.5f
+                    fixedPenalty
                 )
             );
         }
 
-        return new(links);
+        return links;
     }
 
     private void CancelPendingLoad()

@@ -7,6 +7,30 @@ using Navex.Core.World;
 
 namespace Navex.Core.Geometry;
 
+public enum StandingAccelerateDecision
+{
+    KeepAccelerating,
+    LaunchNow,
+    Overshot,
+    NoFeasibleFrame
+}
+
+public enum JumpLandingFailureOutcome
+{
+    ReachedTarget,
+    OvershotRepath,
+    RetrySamePlatform,
+    FailedRepath
+}
+
+public readonly record struct StandingAccelerateDiagnostics
+(
+    float TravelNow,
+    float TravelNext,
+    float MinLandNow,
+    float MaxLandNow
+);
+
 public readonly record struct JumpLaunchWindow
 (
     float MinDist,
@@ -25,8 +49,7 @@ public static class WaypointProgressionMath
     private const float MIN_SEGMENT_LENGTH_SQ      = 0.000001f;
     private const float SEGMENT_END_CAPTURE_RADIUS = 0.05f;
 
-    // Observed in game: the character leaves the ground about 0.12s after the jump action.
-    private const float JUMP_TAKEOFF_LATENCY       = 0.12f;
+    // Observed in game: the character leaves the ground shortly after the jump action.
     private const float NARROW_LANDING_EDGE_MARGIN = 0.25f;
 
     // Measured in game: pressing forward and jump together from rest covers about 2m on flat ground.
@@ -265,43 +288,80 @@ public static class WaypointProgressionMath
         float                runUpSpeed,
         float                linkLenXZ,
         out JumpLaunchWindow window,
-        float                landingDepth = float.PositiveInfinity
+        float                landingDepth      = float.PositiveInfinity,
+        float                frameDeltaSeconds = WorldCharacterPhysics.DEFAULT_FRAME_DELTA_SECONDS,
+        float                acceleration      = WorldCharacterPhysics.GROUND_ACCELERATION,
+        float                maxSpeed          = 0f
     )
     {
         window = default;
 
-        if (!WorldCharacterPhysics.TryComputeJumpTakeoffDistanceWindow(deltaY, launchSpeed, out var minDist, out var maxDist))
-            return false;
+        var effectiveMaxSpeed = maxSpeed > 0.1f ?
+                                    MathF.Max(maxSpeed, MathF.Max(launchSpeed, runUpSpeed)) :
+                                    MathF.Max(launchSpeed, runUpSpeed);
+        var (effectiveLaunchSpeed, launchWindupDist) = EstimateRunningWindupMotion(launchSpeed, effectiveMaxSpeed, acceleration, frameDeltaSeconds);
+        var (effectiveRunUpSpeed, runUpWindupDist)   = EstimateRunningWindupMotion(runUpSpeed,  effectiveMaxSpeed, acceleration, frameDeltaSeconds);
 
-        var apexWithBody = (launchSpeed * (WorldCharacterPhysics.JUMP_SPEED / WorldCharacterPhysics.GRAVITY)) +
+        if (!WorldCharacterPhysics.TryComputeJumpTakeoffDistanceWindow(deltaY, effectiveLaunchSpeed, out var airMinDist, out var airMaxDist))
+        {
+            if (effectiveLaunchSpeed <= 0.1f ||
+                !WorldCharacterPhysics.TryComputeJumpClearanceTimeWindow(deltaY, out var fallbackMinTime, out var fallbackMaxTime))
+                return false;
+
+            airMinDist = effectiveLaunchSpeed * fallbackMinTime;
+            airMaxDist = effectiveLaunchSpeed * fallbackMaxTime;
+        }
+
+        var minDist = airMinDist + launchWindupDist;
+        var maxDist = airMaxDist + launchWindupDist;
+
+        var apexWithBody = (effectiveLaunchSpeed * (WorldCharacterPhysics.JUMP_SPEED / WorldCharacterPhysics.GRAVITY)) +
+                           launchWindupDist +
                            (WorldCharacterPhysics.COLLISION_SPHERE_RADIUS * 0.5f);
         var minBandMax         = MathF.Min(maxDist, minDist + 0.55f);
         var targetDist         = MathF.Min(apexWithBody, MathF.Max(minBandMax, linkLenXZ + 1.0f));
         var preferredLaunchMax = Math.Clamp(MathF.Max(targetDist, minBandMax), minDist, maxDist);
 
-        if (!WorldCharacterPhysics.TryComputeJumpTakeoffDistanceWindow(deltaY, runUpSpeed, out var runUpMin, out var runUpMax))
+        float runUpMin;
+        float runUpMax;
+
+        if (WorldCharacterPhysics.TryComputeJumpTakeoffDistanceWindow(deltaY, effectiveRunUpSpeed, out var runUpAirMin, out var runUpAirMax))
+        {
+            runUpMin = runUpAirMin + runUpWindupDist;
+            runUpMax = runUpAirMax + runUpWindupDist;
+        }
+        else if (effectiveRunUpSpeed > 0.1f &&
+                 WorldCharacterPhysics.TryComputeJumpClearanceTimeWindow(deltaY, out var runUpMinTime, out var runUpMaxTime))
+        {
+            runUpMin = (effectiveRunUpSpeed * runUpMinTime) + runUpWindupDist;
+            runUpMax = (effectiveRunUpSpeed * runUpMaxTime) + runUpWindupDist;
+        }
+        else
         {
             runUpMin = minDist;
             runUpMax = maxDist;
         }
 
+        var accelDist   = WorldCharacterPhysics.ComputeGroundAccelerationDistance(effectiveRunUpSpeed, acceleration);
+        var runUpMargin = MathF.Max(1.15f, accelDist + 0.55f);
         var runUpBackDist = Math.Clamp
         (
-            MathF.Max(preferredLaunchMax + 1.15f, runUpMin + 1.50f),
+            MathF.Max(preferredLaunchMax + runUpMargin, runUpMin + MathF.Max(1.50f, accelDist + 0.75f)),
             runUpMin + 0.75f,
-            MathF.Max(runUpMax + 1.25f, 5.5f)
+            MathF.Max(runUpMax + runUpMargin + 0.50f, 5.5f)
         );
 
         var runUpMinDist   = minDist;
-        var travelDist     = maxDist + (launchSpeed * JUMP_TAKEOFF_LATENCY);
+        var travelDist     = maxDist;
         var maxLandingMiss = landingDepth + NARROW_LANDING_EDGE_MARGIN;
 
-        if (travelDist - preferredLaunchMax > maxLandingMiss)
+        if (float.IsFinite(landingDepth) &&
+            travelDist - preferredLaunchMax > landingDepth * 0.5f)
         {
-            preferredLaunchMax = travelDist - (landingDepth * 0.5f);
+            preferredLaunchMax = MathF.Max(minDist, travelDist - (landingDepth * 0.5f));
             maxDist            = MathF.Max(maxDist, preferredLaunchMax);
             runUpMinDist       = MathF.Max(minDist, travelDist - maxLandingMiss);
-            runUpBackDist      = MathF.Max(runUpBackDist, preferredLaunchMax + 1.15f);
+            runUpBackDist      = MathF.Max(runUpBackDist, preferredLaunchMax + runUpMargin);
         }
 
         window = new(minDist, maxDist, preferredLaunchMax, runUpBackDist, runUpMinDist);
@@ -330,16 +390,514 @@ public static class WaypointProgressionMath
     }
 
     /// <summary>
+    ///     Computes a controlled short-start jump using FFXIV's exact ground acceleration and windup quantization.
+    /// </summary>
+    public static bool TryComputeControlledStandingJump
+    (
+        float     deltaY,
+        float     distXZ,
+        float     landingDepth,
+        float     maxSpeed,
+        float     acceleration,
+        float     frameDeltaSeconds,
+        out float targetLiftoffSpeed,
+        out float triggerSpeed,
+        out float expectedTravel
+    )
+    {
+        targetLiftoffSpeed = 0f;
+        triggerSpeed       = 0f;
+        expectedTravel     = 0f;
+
+        if (maxSpeed <= 0.5f     ||
+            acceleration <= 0.5f ||
+            !WorldCharacterPhysics.TryComputeJumpLandingTimeWindow(deltaY, out var riseTime, out var fallTime))
+            return false;
+
+        var minWindupSpeed = MathF.Min(maxSpeed, WorldCharacterPhysics.EstimateStandingJumpLiftoffSpeed(0f, acceleration, frameDeltaSeconds));
+        var edgeDist       = distXZ - WorldCharacterPhysics.COLLISION_SPHERE_RADIUS;
+        var enforceWallClearance = deltaY > WorldCharacterPhysics.MAX_CLIMB_HEIGHT &&
+                                   deltaY <= WorldCharacterPhysics.MAX_SAFE_JUMP_HEIGHT;
+        var maxClearSpeed = enforceWallClearance ?
+                                (edgeDist > 0f ?
+                                     acceleration * (-riseTime + MathF.Sqrt((riseTime * riseTime) + ((2f * edgeDist) / acceleration))) :
+                                     0f) :
+                                maxSpeed;
+        var maxLandDist = float.IsFinite(landingDepth) ?
+                              distXZ + landingDepth + NARROW_LANDING_EDGE_MARGIN :
+                              float.PositiveInfinity;
+        var maxLandSpeed = float.IsFinite(maxLandDist) ?
+                               acceleration * (-fallTime + MathF.Sqrt((fallTime * fallTime) + ((2f * maxLandDist) / acceleration))) :
+                               maxSpeed;
+        var maxControlledSpeed = MathF.Min(maxSpeed * 0.85f, MathF.Min(maxClearSpeed, maxLandSpeed));
+
+        if (maxControlledSpeed < minWindupSpeed)
+            return false;
+
+        var desiredTravel = float.IsFinite(landingDepth) ?
+                                distXZ + MathF.Min(landingDepth * 0.45f, 0.35f) :
+                                distXZ + 0.35f;
+        var idealSpeed = acceleration * (-fallTime + MathF.Sqrt((fallTime * fallTime) + ((2f * desiredTravel) / acceleration)));
+        var v          = Math.Clamp(idealSpeed, minWindupSpeed, maxControlledSpeed);
+        var accelDist  = WorldCharacterPhysics.ComputeGroundAccelerationDistance(v, acceleration);
+        var travel     = accelDist + (v * fallTime);
+
+        var minReach = enforceWallClearance ?
+                           edgeDist + STANDING_JUMP_REACH_MARGIN :
+                           MathF.Max(0f, distXZ - 0.35f);
+
+        if (travel < minReach ||
+            travel > maxLandDist)
+            return false;
+
+        targetLiftoffSpeed = v;
+        triggerSpeed       = WorldCharacterPhysics.ComputeControlledJumpTriggerSpeed(v, acceleration, frameDeltaSeconds);
+        expectedTravel     = travel;
+        return true;
+    }
+
+    public static bool TryEvaluateStandingAccelerateFrame
+    (
+        float                          deltaY,
+        float                          distXZ,
+        float                          backLandingDepth,
+        float                          forwardLandingDepth,
+        float                          currentSpeed,
+        float                          maxSpeed,
+        float                          acceleration,
+        float                          frameDeltaSeconds,
+        out StandingAccelerateDecision decision,
+        out float                      expectedTravel
+    ) =>
+        TryEvaluateStandingAccelerateFrame
+        (
+            deltaY,
+            distXZ,
+            backLandingDepth,
+            forwardLandingDepth,
+            currentSpeed,
+            maxSpeed,
+            acceleration,
+            frameDeltaSeconds,
+            out decision,
+            out expectedTravel,
+            out _
+        );
+
+    public static bool TryEvaluateStandingAccelerateFrame
+    (
+        float                             deltaY,
+        float                             distXZ,
+        float                             backLandingDepth,
+        float                             forwardLandingDepth,
+        float                             currentSpeed,
+        float                             maxSpeed,
+        float                             acceleration,
+        float                             frameDeltaSeconds,
+        out StandingAccelerateDecision    decision,
+        out float                         expectedTravel,
+        out StandingAccelerateDiagnostics diagnostics
+    )
+    {
+        decision       = StandingAccelerateDecision.KeepAccelerating;
+        expectedTravel = 0f;
+        diagnostics    = default;
+
+        if (maxSpeed <= 0.5f     ||
+            acceleration <= 0.5f ||
+            !WorldCharacterPhysics.TryComputeJumpLandingTimeWindow(deltaY, out _, out var fallTime))
+            return false;
+
+        var dt       = Math.Clamp(frameDeltaSeconds, 1f / 240f, 0.25f);
+        var moveDt   = MathF.Min(dt, WorldCharacterPhysics.MAX_HORIZONTAL_MOVE_STEP_SECONDS);
+        var speedNow = Math.Clamp(currentSpeed, 0f, maxSpeed);
+
+        var backAllowance = float.IsFinite(backLandingDepth) ?
+                                MathF.Min(MathF.Max(backLandingDepth, 0f), 0.45f) :
+                                0.35f;
+        var desiredOffset = float.IsFinite(forwardLandingDepth) ?
+                                (float.IsFinite(backLandingDepth) && forwardLandingDepth < 0.35f ?
+                                     Math.Clamp((forwardLandingDepth - backLandingDepth) * 0.5f, -MathF.Min(backLandingDepth * 0.60f, 0.35f), MathF.Min(forwardLandingDepth * 0.45f, 0.35f)) :
+                                     MathF.Min(forwardLandingDepth * 0.45f, 0.35f)) :
+                                0.35f;
+        var desiredNow = MathF.Max(0.25f, distXZ + desiredOffset);
+        var minLandNow = MathF.Max(0f, distXZ - backAllowance);
+        var maxLandNow = float.IsFinite(forwardLandingDepth) ?
+                             distXZ + forwardLandingDepth + NARROW_LANDING_EDGE_MARGIN :
+                             float.PositiveInfinity;
+
+        var (_, _, travelNow) = EstimateTravelBand(speedNow);
+        var speedNext         = MathF.Min(maxSpeed, speedNow + (acceleration * dt));
+        var stepMove          = speedNext * moveDt;
+        var nextDistXZ        = MathF.Max(0f, distXZ - stepMove);
+        var desiredNext       = MathF.Max(0.25f, nextDistXZ + desiredOffset);
+        var maxLandNext       = float.IsFinite(forwardLandingDepth) ?
+                                    nextDistXZ + forwardLandingDepth + NARROW_LANDING_EDGE_MARGIN :
+                                    float.PositiveInfinity;
+        var (travelLowNext, travelHighNext, travelNext) = EstimateTravelBand(speedNext);
+
+        expectedTravel = travelNow;
+        diagnostics    = new(travelNow, travelNext, minLandNow, maxLandNow);
+
+        if (travelNow > maxLandNow)
+        {
+            decision = StandingAccelerateDecision.Overshot;
+            return true;
+        }
+
+        if (travelNow < minLandNow && travelLowNext > maxLandNext)
+        {
+            decision = StandingAccelerateDecision.NoFeasibleFrame;
+            return true;
+        }
+
+        var errorNow  = MathF.Abs(travelNow - desiredNow);
+        var errorNext = MathF.Abs(travelNext - desiredNext);
+
+        if (travelNow >= minLandNow &&
+            (errorNow <= errorNext || travelNext > maxLandNext || travelHighNext > maxLandNext || speedNext <= speedNow + 1e-3f))
+            decision = StandingAccelerateDecision.LaunchNow;
+        else
+            decision = StandingAccelerateDecision.KeepAccelerating;
+
+        return true;
+
+        (float TravelLow, float TravelHigh, float TravelExpected) EstimateTravelBand(float speed)
+        {
+            var dtLow             = MathF.Max(1f / 240f, dt * 0.96f);
+            var dtHigh            = dt * 1.02f;
+            var framesMin         = (int)MathF.Ceiling(WorldCharacterPhysics.JUMP_WINDUP_SECONDS / dtHigh);
+            var framesMax         = (int)MathF.Ceiling(WorldCharacterPhysics.JUMP_WINDUP_SECONDS / dtLow);
+            var (vLow, rollLow)   = SimulateDiscreteWindup(speed, maxSpeed, acceleration, dt, framesMin);
+            var (vHigh, rollHigh) = SimulateDiscreteWindup(speed, maxSpeed, acceleration, dt, framesMax);
+            var airSpeedScale     = moveDt / dt;
+            var remMin            = MathF.Max(0f, dt + WorldCharacterPhysics.JUMP_WINDUP_SECONDS - (framesMin * dt)) + fallTime;
+            var remMax            = MathF.Max(0f, dt + WorldCharacterPhysics.JUMP_WINDUP_SECONDS - (framesMax * dt)) + fallTime;
+            var tLow              = rollLow  + (vLow  * airSpeedScale * remMin);
+            var tHigh             = rollHigh + (vHigh * airSpeedScale * remMax);
+            return (tLow, tHigh, (tLow + tHigh) * 0.5f);
+        }
+    }
+
+    public static bool TryEvaluateWalkPrepStep
+    (
+        float     deltaY,
+        float     distXZ,
+        float     backLandingDepth,
+        float     forwardLandingDepth,
+        float     currentSpeed,
+        float     maxSpeed,
+        float     runAcceleration,
+        float     walkAcceleration,
+        float     walkMaxSpeed,
+        float     frameDeltaSeconds,
+        out float expectedPrepStepMove,
+        out float expectedPostPrepTravel
+    )
+    {
+        expectedPrepStepMove   = 0f;
+        expectedPostPrepTravel = 0f;
+
+        if (walkAcceleration <= 0.5f                    ||
+            walkAcceleration >= runAcceleration - 0.5f  ||
+            walkMaxSpeed     <= 0.5f                    ||
+            currentSpeed     >= walkMaxSpeed - 0.1f)
+            return false;
+
+        var dt         = Math.Clamp(frameDeltaSeconds, 1f / 240f, 0.25f);
+        var moveDt     = MathF.Min(dt, WorldCharacterPhysics.MAX_HORIZONTAL_MOVE_STEP_SECONDS);
+        var walkSpeed  = MathF.Min(walkMaxSpeed, MathF.Max(0f, currentSpeed) + (walkAcceleration * dt));
+        var prepMove   = walkSpeed * moveDt;
+        var nextDistXZ = distXZ - prepMove;
+
+        if (prepMove <= 1e-3f || nextDistXZ <= 0.25f)
+            return false;
+
+        if (!TryEvaluateStandingAccelerateFrame
+            (
+                deltaY,
+                nextDistXZ,
+                backLandingDepth,
+                forwardLandingDepth,
+                walkSpeed,
+                maxSpeed,
+                runAcceleration,
+                dt,
+                out var nextDecision,
+                out var nextTravel
+            ) ||
+            nextDecision != StandingAccelerateDecision.LaunchNow)
+            return false;
+
+        expectedPrepStepMove   = prepMove;
+        expectedPostPrepTravel = nextTravel;
+        return true;
+    }
+
+    public static JumpLandingFailureOutcome EvaluateJumpLandingFailure
+    (
+        Vector3 currentPos,
+        Vector3 stepStart,
+        Vector3 stepEnd,
+        int     nextFailCount,
+        int     maxFailures,
+        float   maxDyBelowTarget  = 0.35f,
+        float   samePlatformMaxDy = 0.35f
+    )
+    {
+        if (currentPos.Y >= stepEnd.Y - maxDyBelowTarget)
+            return JumpLandingFailureOutcome.ReachedTarget;
+
+        var linkVecXZ   = (stepEnd - stepStart) with { Y = 0f };
+        var linkLenXZ   = linkVecXZ.Length();
+        var alongPastEnd = linkLenXZ > 0.1f ?
+                               Vector3.Dot((currentPos - stepEnd) with { Y = 0f }, linkVecXZ / linkLenXZ) :
+                               0f;
+
+        if (linkLenXZ > 0.1f && alongPastEnd > 0.5f)
+            return JumpLandingFailureOutcome.OvershotRepath;
+
+        if (nextFailCount > maxFailures)
+            return JumpLandingFailureOutcome.FailedRepath;
+
+        var distFromStartXZ = ((currentPos - stepStart) with { Y = 0f }).Length();
+
+        if (MathF.Abs(currentPos.Y - stepStart.Y) <= samePlatformMaxDy &&
+            alongPastEnd <= 0.05f                                      &&
+            distFromStartXZ <= MathF.Max(linkLenXZ + 1.5f, 3.0f))
+            return JumpLandingFailureOutcome.RetrySamePlatform;
+
+        return JumpLandingFailureOutcome.FailedRepath;
+    }
+
+    public static bool TrySolveDirectStandingLaunchDistance
+    (
+        float     deltaY,
+        float     backLandingDepth,
+        float     forwardLandingDepth,
+        float     maxSpeed,
+        float     acceleration,
+        float     frameDeltaSeconds,
+        float     minAllowedDist,
+        float     maxAllowedDist,
+        out float targetDistXZ,
+        out float expectedTravel
+    )
+    {
+        targetDistXZ   = 0f;
+        expectedTravel = 0f;
+
+        if (maxSpeed <= 0.5f || acceleration <= 0.5f || maxAllowedDist < minAllowedDist)
+            return false;
+
+        var dt     = Math.Clamp(frameDeltaSeconds, 1f / 240f, 0.25f);
+        var dtLow  = MathF.Max(1f / 240f, dt * 0.98f);
+        var dtHigh = dt * 1.02f;
+
+        if (!TryEvaluateStandingAccelerateFrame(deltaY, 1.0f, backLandingDepth, forwardLandingDepth, 0f, maxSpeed, acceleration, dtLow,  out _, out var tLow)  ||
+            !TryEvaluateStandingAccelerateFrame(deltaY, 1.0f, backLandingDepth, forwardLandingDepth, 0f, maxSpeed, acceleration, dt,     out _, out var tMid)  ||
+            !TryEvaluateStandingAccelerateFrame(deltaY, 1.0f, backLandingDepth, forwardLandingDepth, 0f, maxSpeed, acceleration, dtHigh, out _, out var tHigh))
+            return false;
+
+        var travelMin     = MathF.Min(tMid, MathF.Min(tLow, tHigh));
+        var travelMax     = MathF.Max(tMid, MathF.Max(tLow, tHigh));
+        var backAllowance = float.IsFinite(backLandingDepth) ?
+                                MathF.Min(MathF.Max(backLandingDepth, 0f), 0.45f) :
+                                0.35f;
+        var lowBound = MathF.Max
+        (
+            MathF.Max(0.25f, minAllowedDist),
+            float.IsFinite(forwardLandingDepth) ? travelMax - forwardLandingDepth + 0.05f : 0.25f
+        );
+        var highBound = MathF.Min(maxAllowedDist, travelMin + backAllowance - 0.04f);
+
+        if (lowBound > highBound)
+            return false;
+
+        var nearMargin = MathF.Min
+        (
+            0.125f,
+            MathF.Max(0.05f, (backAllowance + (float.IsFinite(forwardLandingDepth) ? forwardLandingDepth : 0.45f)) * 0.30f)
+        );
+        var candidate = Math.Clamp(travelMin + backAllowance - nearMargin, lowBound, highBound);
+
+        foreach (var probeDt in (ReadOnlySpan<float>)[dtLow, dt, dtHigh])
+        {
+            if (!TryEvaluateStandingAccelerateFrame
+                (
+                    deltaY,
+                    candidate,
+                    backLandingDepth,
+                    forwardLandingDepth,
+                    0f,
+                    maxSpeed,
+                    acceleration,
+                    probeDt,
+                    out var decision,
+                    out _
+                ) ||
+                decision != StandingAccelerateDecision.LaunchNow)
+                return false;
+        }
+
+        targetDistXZ   = candidate;
+        expectedTravel = tMid;
+        return true;
+    }
+
+    public static bool ShouldApproachJumpStartWhenHeightLimited
+    (
+        Vector3 currentPos,
+        Vector3 stepStart,
+        Vector3 stepEnd,
+        float   maxBelowStart = 0.35f
+    )
+    {
+        if (stepEnd.Y - stepStart.Y > WorldCharacterPhysics.JUMP_HEIGHT)
+            return false;
+
+        var distToStartXZ = ((stepStart - currentPos) with { Y = 0f }).Length();
+        return distToStartXZ > 0.12f                  &&
+               currentPos.Y  < stepStart.Y - 0.03f    &&
+               currentPos.Y  >= stepStart.Y - maxBelowStart;
+    }
+
+    public static bool ShouldHoldForRunAndLaunchAlignment
+    (
+        int    jumpRunUpCount,
+        int    maxJumpRunUps,
+        float  distXZ,
+        float  landingDepth,
+        float  currentSpeed,
+        float  standingMaxSpeed,
+        float  yawErrorRad,
+        float  normalMaxAlignRad,
+        float  narrowMaxAlignRad,
+        double alignElapsedSeconds,
+        double alignTimeoutSeconds
+    )
+    {
+        if (jumpRunUpCount < maxJumpRunUps || alignElapsedSeconds >= alignTimeoutSeconds)
+            return false;
+
+        if (distXZ > 1.0f && !float.IsFinite(landingDepth))
+            return false;
+
+        var threshold = float.IsFinite(landingDepth) && currentSpeed <= standingMaxSpeed ?
+                            narrowMaxAlignRad :
+                            normalMaxAlignRad;
+        return yawErrorRad > threshold;
+    }
+
+    public static bool ShouldHoldRunAndLaunchForSnapAlignment
+    (
+        int    jumpRunUpCount,
+        int    maxJumpRunUps,
+        float  distXZ,
+        float  predictedDistXZ,
+        float  minLaunchDist,
+        float  landingDepth,
+        float  currentSpeed,
+        float  standingMaxSpeed,
+        float  yawErrorRad,
+        float  maxAlignRad,
+        float  narrowMaxAlignRad,
+        double alignElapsedSeconds,
+        double alignTimeoutSeconds
+    )
+    {
+        if (alignElapsedSeconds >= alignTimeoutSeconds)
+            return false;
+
+        if (ShouldHoldForRunAndLaunchAlignment
+            (
+                jumpRunUpCount,
+                maxJumpRunUps,
+                distXZ,
+                landingDepth,
+                currentSpeed,
+                standingMaxSpeed,
+                yawErrorRad,
+                maxAlignRad,
+                narrowMaxAlignRad,
+                alignElapsedSeconds,
+                alignTimeoutSeconds
+            ))
+            return true;
+
+        var requiredAlignRad = float.IsFinite(landingDepth) && currentSpeed <= standingMaxSpeed ?
+                                   MathF.Min(maxAlignRad, narrowMaxAlignRad) :
+                                   maxAlignRad;
+
+        if (yawErrorRad <= requiredAlignRad)
+            return false;
+
+        return currentSpeed    <= standingMaxSpeed ||
+               predictedDistXZ <= minLaunchDist;
+    }
+
+    private static (float LiftoffSpeed, float RollDistance) SimulateDiscreteWindup
+    (
+        float initialSpeed,
+        float maxSpeed,
+        float acceleration,
+        float dt,
+        int   frames
+    )
+    {
+        var moveDt = MathF.Min(dt, WorldCharacterPhysics.MAX_HORIZONTAL_MOVE_STEP_SECONDS);
+        var v      = Math.Clamp(initialSpeed, 0f, maxSpeed);
+        var roll   = 0f;
+
+        for (var i = 0; i < frames; ++i)
+        {
+            v     = MathF.Min(maxSpeed, v + (acceleration * dt));
+            roll += v * moveDt;
+        }
+
+        return (v, roll);
+    }
+
+    private static (float LiftoffSpeed, float WindupDistance) EstimateRunningWindupMotion
+    (
+        float initialSpeed,
+        float maxSpeed,
+        float acceleration,
+        float frameDeltaSeconds
+    )
+    {
+        var latency = WorldCharacterPhysics.ComputeJumpTakeoffLatency(frameDeltaSeconds);
+        var v0      = MathF.Max(0f, initialSpeed);
+        var cap     = MathF.Max(v0, maxSpeed);
+
+        if (acceleration <= 0.1f || v0 >= cap - 1e-4f)
+            return (v0, v0 * latency);
+
+        var tAccel       = MathF.Min(latency, (cap - v0) / acceleration);
+        var liftoffSpeed = v0 + (acceleration * tAccel);
+        var windupDist   = (v0 * tAccel) + (0.5f * acceleration * tAccel * tAccel) + (liftoffSpeed * (latency - tAccel));
+        return (liftoffSpeed, windupDist);
+    }
+
+    /// <summary>
     ///     Estimates the horizontal distance covered from the jump action until the arc falls back to <paramref name="deltaY" />.
     /// </summary>
     public static float EstimateRunningJumpTravel
     (
         float deltaY,
-        float speed
-    ) =>
-        WorldCharacterPhysics.TryComputeJumpClearanceTimeWindow(MathF.Max(deltaY, 0.01f), out _, out var fallTime) ?
-            speed * (fallTime + JUMP_TAKEOFF_LATENCY) :
-            0f;
+        float speed,
+        float frameDeltaSeconds = WorldCharacterPhysics.DEFAULT_FRAME_DELTA_SECONDS,
+        float maxSpeed          = 0f,
+        float acceleration      = WorldCharacterPhysics.GROUND_ACCELERATION
+    )
+    {
+        if (!WorldCharacterPhysics.TryComputeJumpClearanceTimeWindow(MathF.Max(deltaY, 0.01f), out _, out var fallTime))
+            return 0f;
+
+        var effectiveMax               = maxSpeed > 0.1f ? MathF.Max(maxSpeed, speed) : speed;
+        var (liftoffSpeed, windupDist) = EstimateRunningWindupMotion(speed, effectiveMax, acceleration, frameDeltaSeconds);
+        return windupDist + (liftoffSpeed * fallTime);
+    }
 
     /// <summary>
     ///     Returns whether the path drops off the far side shortly after the jump, so overshooting the landing is harmless.
@@ -376,7 +934,10 @@ public static class WaypointProgressionMath
         NavigationStep walkStep,
         NavigationStep jumpStep,
         float          effectiveSpeed,
-        float          landingDepth = float.PositiveInfinity
+        float          landingDepth      = float.PositiveInfinity,
+        float          frameDeltaSeconds = WorldCharacterPhysics.DEFAULT_FRAME_DELTA_SECONDS,
+        float          acceleration      = WorldCharacterPhysics.GROUND_ACCELERATION,
+        float          maxSpeed          = 0f
     )
     {
         if (walkStep.Action != NavigationActionKind.Walk ||
@@ -394,7 +955,7 @@ public static class WaypointProgressionMath
         if (linkLenXZ < 0.1f)
             return false;
 
-        if (!TryComputeJumpLaunchWindow(deltaY, effectiveSpeed, effectiveSpeed, linkLenXZ, out var win, landingDepth))
+        if (!TryComputeJumpLaunchWindow(deltaY, effectiveSpeed, effectiveSpeed, linkLenXZ, out var win, landingDepth, frameDeltaSeconds, acceleration, maxSpeed))
             return false;
 
         var flatWalkEnd   = walkStep.End with { Y = 0f };
