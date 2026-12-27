@@ -26,7 +26,8 @@ internal static class GroundRasterizer
         MeshInstance Instance,
         AABB         WorldBounds,
         Vector3[]?   PretransformedVertices = null,
-        bool         HasWalkableCandidate   = true
+        bool         HasWalkableCandidate   = true,
+        MeshType     MeshType               = MeshType.FileMesh
     );
 
     public static void RasterizeJobs

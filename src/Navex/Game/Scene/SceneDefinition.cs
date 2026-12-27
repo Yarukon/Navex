@@ -3,6 +3,7 @@ using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
 using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Layer;
 using Lumina.Excel.Sheets;
+using Navex.Core.Build;
 using Navex.Core.Build.Ground;
 using LayoutPathInstance = Navex.UI.Debug.Layout.PathLayoutInstance;
 
@@ -72,8 +73,8 @@ public class SceneDefinition
         var territoryRow = worldState.GetLuminaRow<TerritoryType>(TerritoryID);
         TerritoryIntendedUse              = territoryRow?.TerritoryIntendedUse.RowId   ?? 0;
         TerritoryContentFinderConditionID = territoryRow?.ContentFinderCondition.RowId ?? 0;
-        var isDeepDungeon     = TerritoryIntendedUse == 31;
-        var passableInstances = CollectPassableInstances(layout);
+        var isDeepDungeon = TerritoryIntendedUse == 31;
+        var (passableInstances, closedDoorInstances, encounterArenaInstances) = CollectDynamicInstances(layout, TerritoryID);
 
         foreach (var (_, v) in layout->Layers)
         {
@@ -145,12 +146,31 @@ public class SceneDefinition
                 if ((cast->Flags3 & 0x10) == 0)
                     continue;
 
+                var matId   = ((ulong)cast->MaterialIdHigh   << 32) | cast->MaterialIdLow;
+                var matMask = ((ulong)cast->MaterialMaskHigh << 32) | cast->MaterialMaskLow;
+
+                var isLoaded   = v.Value->IsColliderLoaded();
+                var isActive   = isLoaded && v.Value->IsColliderActive();
+                var layerMask  = isLoaded ? cast->TriggerBoxLayoutInstance.GetLayerMask() : 0UL;
+                var isIncluded = CollisionMaterial.ShouldIncludeCollisionBox
+                (
+                    matId,
+                    isLoaded,
+                    isActive,
+                    layerMask,
+                    cast->TriggerBoxLayoutInstance.ActiveByDefault,
+                    closedDoorInstances.Contains((nint)cast),
+                    encounterArenaInstances.Contains((nint)cast)
+                );
+
+                if (!isIncluded)
+                    continue;
+
                 if (cast->PcbPathCrc != 0 && !MeshPaths.ContainsKey(cast->PcbPathCrc))
                     MeshPaths[cast->PcbPathCrc] = GameLayoutService.ReadString(layout->CrcToPath.FindPtr(cast->PcbPathCrc));
                 Colliders.Add
                 (
-                    (k, cast->Transform, cast->PcbPathCrc, ((ulong)cast->MaterialIdHigh << 32) | cast->MaterialIdLow,
-                        ((ulong)cast->MaterialMaskHigh                                  << 32) | cast->MaterialMaskLow, cast->TriggerBoxLayoutInstance.Type)
+                    (k, cast->Transform, cast->PcbPathCrc, matId, matMask, cast->TriggerBoxLayoutInstance.Type)
                 );
             }
         }
@@ -224,24 +244,43 @@ public class SceneDefinition
         }
     }
 
-    private static unsafe HashSet<nint> CollectPassableInstances
+    private static unsafe (HashSet<nint> Passable, HashSet<nint> ClosedDoors, HashSet<nint> EncounterArenas) CollectDynamicInstances
     (
-        LayoutManager* layout
+        LayoutManager* layout,
+        uint           territoryId
     )
     {
-        HashSet<nint> instances = [];
-        var           groups    = layout->InstancesByType.FindPtr(InstanceType.SharedGroup);
+        HashSet<nint> passable        = [];
+        HashSet<nint> closedDoors     = [];
+        HashSet<nint> encounterArenas = [];
+        var           groups          = layout->InstancesByType.FindPtr(InstanceType.SharedGroup);
         if (groups == null)
-            return instances;
+            return (passable, closedDoors, encounterArenas);
+
+        var isOccultCrescent = territoryId is 1252 or 1346;
 
         foreach (var (_, entry) in *groups)
         {
-            var group      = (SharedGroupLayoutInstance*)entry.Value;
+            var group = (SharedGroupLayoutInstance*)entry.Value;
+
+            if (FollowsMovePath(group->ActionController1) ||
+                FollowsMovePath(group->ActionController2))
+            {
+                passable.Add((nint)group);
+                CollectGroupDescendants(group, passable);
+                continue;
+            }
+
+            if (isOccultCrescent &&
+                group->NestingLevel == 0 &&
+                IsOccultCrescentEncounterArena(group))
+                CollectGroupCollisionBoxes(group, encounterArenas);
+
             var controller = group->ActionController1;
             if (controller == null || controller->AnimationType is < 1 or > 3)
                 continue;
 
-            var door = (SGDoorActionController*)controller;
+            var door           = (SGDoorActionController*)controller;
             var hasActiveRange = door->Range != null && (door->Range->Flags3 & 0x10) != 0;
 
             switch (door->State)
@@ -252,7 +291,7 @@ public class SceneDefinition
                     foreach (var collision in new ReadOnlySpan<nint>(&door->Collision, 4))
                     {
                         if (collision != 0)
-                            instances.Add(collision);
+                            passable.Add(collision);
                     }
                     break;
 
@@ -260,18 +299,25 @@ public class SceneDefinition
                 case SGDoorActionController.DoorState.Closing:
                     // 仅当存在激活的自动感应门范围时才视为可通行；事件/锁定门保持实体碰撞
                     if (!hasActiveRange)
+                    {
+                        foreach (var collision in new ReadOnlySpan<nint>(&door->Collision, 4))
+                        {
+                            if (collision != 0)
+                                closedDoors.Add(collision);
+                        }
                         break;
+                    }
 
                     foreach (var doorObject in door->DoorObjects)
                     {
                         if (doorObject.Value != null)
-                            instances.Add((nint)doorObject.Value);
+                            passable.Add((nint)doorObject.Value);
                     }
 
                     foreach (var collision in new ReadOnlySpan<nint>(&door->Collision, 4))
                     {
                         if (collision != 0)
-                            instances.Add(collision);
+                            passable.Add(collision);
                     }
                     break;
             }
@@ -281,9 +327,65 @@ public class SceneDefinition
         {
             var group = (SharedGroupLayoutInstance*)entry.Value;
             if (group->NestingLevel == 0)
-                SceneTimelineGeometry.Collect(group, instances);
+                SceneTimelineGeometry.Collect(group, passable);
         }
 
-        return instances;
+        return (passable, closedDoors, encounterArenas);
+    }
+
+    private static unsafe bool FollowsMovePath
+    (
+        SGActionController* action
+    ) =>
+        action != null && action->AnimationType is 8 or 9;
+
+    private static unsafe bool IsOccultCrescentEncounterArena
+    (
+        SharedGroupLayoutInstance* group
+    )
+    {
+        var handle = group->ResourceHandle;
+        if (handle == null)
+            return false;
+
+        var path = handle->FileName.ToString();
+        return path.StartsWith("bgcommon/world/mkd/shared/for_bg/sgbg_w_mkd_col", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static unsafe void CollectGroupDescendants
+    (
+        SharedGroupLayoutInstance* group,
+        HashSet<nint>              target
+    )
+    {
+        foreach (var child in group->Instances.Instances)
+        {
+            var instance = child.Value->Instance;
+            if (instance == null)
+                continue;
+
+            target.Add((nint)instance);
+            if (instance->Id.Type == InstanceType.SharedGroup)
+                CollectGroupDescendants((SharedGroupLayoutInstance*)instance, target);
+        }
+    }
+
+    private static unsafe void CollectGroupCollisionBoxes
+    (
+        SharedGroupLayoutInstance* group,
+        HashSet<nint>              target
+    )
+    {
+        foreach (var child in group->Instances.Instances)
+        {
+            var instance = child.Value->Instance;
+            if (instance == null)
+                continue;
+
+            if (instance->Id.Type == InstanceType.CollisionBox)
+                target.Add((nint)instance);
+            else if (instance->Id.Type == InstanceType.SharedGroup)
+                CollectGroupCollisionBoxes((SharedGroupLayoutInstance*)instance, target);
+        }
     }
 }

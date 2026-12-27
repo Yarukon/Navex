@@ -4,6 +4,7 @@ namespace Navex.Core.Build.Enums;
 public enum CollisionMaterialFlags : ulong
 {
     None                   = 0,
+    ConditionalCollider    = 0x400,
     WaterSurface           = 0x800,
     CharacterCollision     = 0x2000,
     FishingSurface         = 0x8000,

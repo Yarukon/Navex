@@ -110,6 +110,10 @@ public sealed class NavigationMoveExecutor
 
     private const float LAND_GROUND_WALK_MAX_DY = 2.5f;
 
+    private const float DROP_OVERSHOOT_BELOW_DY = 1.25f;
+
+    private const float DROP_GROUNDED_MAX_FRAME_DY = 0.05f;
+
     private const float DIVE_TRANSITION_COOLDOWN_SECONDS = 0.5f;
 
     private const float DIVE_ENTRY_TRIGGER_RADIUS_SQ = 2.0f * 2.0f;
@@ -730,6 +734,18 @@ public sealed class NavigationMoveExecutor
             return;
         }
 
+        if (step.Action == NavigationActionKind.Drop &&
+            !IsFlying                                &&
+            !IsDiving                                &&
+            !gameControl.IsJumping()                 &&
+            currentPos.Y < step.End.Y - DROP_OVERSHOOT_BELOW_DY &&
+            MathF.Abs(currentPos.Y - prevPos.Y) <= DROP_GROUNDED_MAX_FRAME_DY)
+        {
+            ResetHooks();
+            TriggerRepath(currentPos, $"下落已跌穿预期落点高度 (PosY={currentPos.Y:f2}, TargetY={step.End.Y:f2})，立即重算", false);
+            return;
+        }
+
         var pauseStuckTimer = DriveStep(step, currentPos, prevPos);
 
         if (pauseStuckTimer ||
@@ -1068,6 +1084,26 @@ public sealed class NavigationMoveExecutor
                     return true;
                 }
             }
+        }
+
+        if (step.Action == NavigationActionKind.Drop      &&
+            !IsFlying                                     &&
+            !IsDiving                                     &&
+            !(gameControl?.IsJumping() ?? false)          &&
+            MathF.Abs(currentPos.Y - prevPos.Y) <= DROP_GROUNDED_MAX_FRAME_DY &&
+            WaypointProgressionMath.TryResolveDropOvershootAdvanceIndex
+            (
+                groundQuery,
+                dataStore.Current?.Ground,
+                activePath.Steps,
+                stepIndex,
+                currentPos,
+                out var dropAdvancedIndex,
+                DROP_OVERSHOOT_BELOW_DY
+            ))
+        {
+            nextStepIndex = dropAdvancedIndex;
+            return true;
         }
 
         if (IsStepReached(step, stepIndex, currentPos, prevPos, isFinalStep))

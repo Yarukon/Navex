@@ -47,6 +47,51 @@ public static class CollisionMaterial
         return flags;
     }
 
+    public static bool IsConditional
+    (
+        ulong material
+    ) =>
+        (material & 0x410UL) == (ulong)CollisionMaterialFlags.ConditionalCollider;
+
+    public static bool IsConditionalBody
+    (
+        ulong material
+    ) =>
+        IsConditional(material) &&
+        MatchesFilter
+        (
+            material,
+            CollisionMaterialFlags.CharacterCollision |
+            CollisionMaterialFlags.WaterSurface       |
+            CollisionMaterialFlags.FishingSurface,
+            CollisionMaterialFlags.CharacterCollision
+        );
+
+    public static bool ShouldIncludeCollisionBox
+    (
+        ulong material,
+        bool  isColliderLoaded,
+        bool  isColliderActive,
+        ulong layerMask,
+        bool  activeByDefault,
+        bool  isClosedDoor,
+        bool  isDynamicEncounterArena = false
+    )
+    {
+        var isConditionalBody = IsConditionalBody(material);
+
+        if (isConditionalBody && isDynamicEncounterArena)
+            return false;
+
+        if (isColliderLoaded)
+            return isColliderActive && (layerMask & 1UL) != 0;
+
+        if (isConditionalBody)
+            return isClosedDoor;
+
+        return activeByDefault;
+    }
+
     public static bool MatchesFilter
     (
         ulong                  material,

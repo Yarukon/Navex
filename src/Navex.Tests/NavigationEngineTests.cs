@@ -4018,6 +4018,468 @@ public sealed class NavigationEngineTests
         }
     }
 
+    [Fact]
+    public void WaypointProgressionMathDropOvershootAdvancesToLowerPathStep()
+    {
+        var query = new GroundSpatialQuery();
+        var steps = new List<NavigationStep>
+        {
+            new(NavigationActionKind.Drop, new(0f, 10f, 0f), new(0f, 6f, 3f),  0.5f),
+            new(NavigationActionKind.Walk, new(0f, 6f,  3f), new(0f, 6f, 4f),  0.5f),
+            new(NavigationActionKind.Drop, new(0f, 6f,  4f), new(0f, 0f, 7f),  0.5f),
+            new(NavigationActionKind.Walk, new(0f, 0f,  7f), new(0f, 0f, 15f), 0.5f)
+        };
+
+        // Case 1: Overshot the Y=6 mid-cliff perch and landed right on the lower Drop landing (0, 0, 7) -> advance straight to step 3 (Walk 7..15).
+        var landedOnBottomEnd = WaypointProgressionMath.TryResolveDropOvershootAdvanceIndex
+        (
+            query,
+            null,
+            steps,
+            0,
+            new(0f, 0.05f, 6.6f),
+            out var nextAfterEnd
+        );
+        Assert.True(landedOnBottomEnd);
+        Assert.Equal(3, nextAfterEnd);
+
+        // Case 2: Overshot directly onto the middle of the lower Walk segment (0, 0, 10.5) -> advance straight to step 3.
+        var landedOnLowerWalk = WaypointProgressionMath.TryResolveDropOvershootAdvanceIndex
+        (
+            query,
+            null,
+            steps,
+            0,
+            new(0.5f, 0.05f, 10.5f),
+            out var nextOnWalk
+        );
+        Assert.True(landedOnLowerWalk);
+        Assert.Equal(3, nextOnWalk);
+
+        // Case 3: Landed at the bottom far off-path -> must return false so executor triggers immediate repath instead of walking back into the cliff.
+        var landedOffPath = WaypointProgressionMath.TryResolveDropOvershootAdvanceIndex
+        (
+            query,
+            null,
+            steps,
+            0,
+            new(12f, 0.05f, 6.6f),
+            out _
+        );
+        Assert.False(landedOffPath);
+
+        // Case 4: Still near the mid-cliff perch height (not strictly below End.Y - 1.25m) -> must return false.
+        var stillNearPerch = WaypointProgressionMath.TryResolveDropOvershootAdvanceIndex
+        (
+            query,
+            null,
+            steps,
+            0,
+            new(0f, 5.4f, 2.8f),
+            out _
+        );
+        Assert.False(stillNearPerch);
+    }
+
+    [Fact]
+    public void GroundNavBuilderRejectsBrittleMidCliffDropLinkAndDropsStraightToBottom()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        // Keep the entire cliff strictly inside tile (32, 32) (X/Z in 0..32) so long 8m drop landings stay inside the tile.
+        // High cliff plateau (Y=8, Z: 2..10), a narrow brittle mid-cliff sliver (Y=5, X: 15.4..16.6, Z: 11.5..12.4)
+        // that faster walk/sprint drop trajectories overshoot straight past, and wide bottom ground (Y=0, Z: 10..28).
+        scene.Meshes.Add("plateau", CreateBoxMesh(MeshType.FileMesh, new(4f, 0f, 2f), new(28f, 8f, 10f), mat));
+        scene.Meshes.Add("sliver", CreateBoxMesh(MeshType.FileMesh, new(15.4f, 4.4f, 11.5f), new(16.6f, 5.0f, 12.4f), mat));
+        scene.Meshes.Add("bottom", CreateBoxMesh(MeshType.FileMesh, new(4f, -1f, 10f), new(28f, 0f, 28f), mat));
+
+        var data = new GroundNavBuilder().Build("test-reject-brittle-midcliff-drop", scene, new());
+
+        try
+        {
+            Assert.True(data.GeneratedDropDownLinkCount > 0, "Expected valid drop-down links from plateau to bottom");
+
+            for (var t = 0; t < data.Mesh.GetMaxTiles(); ++t)
+            {
+                var tile = data.Mesh.GetTile(t);
+
+                if (tile?.data?.polys == null)
+                    continue;
+
+                for (var p = 0; p < tile.data.header.polyCount; ++p)
+                {
+                    var poly = tile.data.polys[p];
+
+                    if (poly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION ||
+                        (NavmeshArea)poly.GetArea() != NavmeshArea.GeneratedDropDown     ||
+                        poly.vertCount < 2)
+                        continue;
+
+                    var endX = tile.data.verts[(poly.verts[1] * 3) + 0];
+                    var endY = tile.data.verts[(poly.verts[1] * 3) + 1];
+                    var endZ = tile.data.verts[(poly.verts[1] * 3) + 2];
+
+                    var landsOnMidCliffSliver =
+                        endX >= 14.8f && endX <= 17.2f &&
+                        endZ >= 10.8f && endZ <= 13.2f &&
+                        endY >= 4.0f  && endY <= 5.8f;
+
+                    Assert.False(landsOnMidCliffSliver, $"Brittle mid-cliff drop link should have been rejected: ({endX:F2}, {endY:F2}, {endZ:F2})");
+                }
+            }
+
+            var path = new GroundPlanner().Plan(data, LogicalLinkSet.Empty, new(new(16f, 8.2f, 6f), new(16f, 0.2f, 22f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Contains(path.Steps, s => s.Action == NavigationActionKind.Drop);
+            Assert.DoesNotContain(path.Steps, s => s.End.Y is >= 4.0f and <= 5.8f);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundPerchPrunerRestoresEssentialSteppingStoneAndPrunesRedundantTinyPerch()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        // Keep strictly inside tile (16, 16) (X/Z in 0..64) so neither perch is split by a tile border.
+        // Lower platform (Y=0) and upper platform (Y=2.5, too tall to jump directly >1.65m),
+        // bridged ONLY by a small isolated mid-height stepping stone (3.25m x 3.25m -> ~2.0m x 2.0m = ~64 cells walkable
+        // after edge erosion, surviving REGION_MIN_AREA=48 and matching GroundPerchPruner's compact nub predicate
+        // so RestorePairwise must restore it).
+        scene.Meshes.Add("platform-a", CreateBoxMesh(MeshType.FileMesh, new(4f, -1f, 10f), new(14.5f, 0f, 24f), mat));
+        scene.Meshes.Add("stepping-stone", CreateBoxMesh(MeshType.FileMesh, new(14.5f, 0.5f, 15.25f), new(17.75f, 1.25f, 18.50f), mat));
+        scene.Meshes.Add("platform-b", CreateBoxMesh(MeshType.FileMesh, new(17.75f, 1.5f, 10f), new(29f, 2.5f, 24f), mat));
+
+        // Identical-sized dead-end tiny perch sitting on platform-a: adds no connectivity between normal pieces,
+        // so GroundPerchPruner must prune all generated links entering or leaving it.
+        scene.Meshes.Add("deadend-perch", CreateBoxMesh(MeshType.FileMesh, new(6.0f, 0f, 15.25f), new(9.25f, 1.25f, 18.50f), mat));
+
+        var data = new GroundNavBuilder().Build("test-perch-restore-and-prune", scene, new());
+
+        try
+        {
+            var query = new GroundSpatialQuery();
+            Assert.True(query.IsPointOnMesh(data, new(16.125f, 1.35f, 16.875f), 0.5f), "Expected stepping stone mesh to survive region filtering");
+            Assert.True(query.IsPointOnMesh(data, new(7.625f,  1.35f, 16.875f), 0.5f), "Expected dead-end perch mesh to survive region filtering");
+
+            // Essential stepping stone must be restored so A -> B succeeds via two upward jumps.
+            var path = new GroundPlanner().Plan(data, LogicalLinkSet.Empty, new(new(12.0f, 0.2f, 16.875f), new(23f, 2.7f, 16.875f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.True(path.Steps.Count(s => s.Action == NavigationActionKind.Jump) >= 2,
+                $"Expected two jumps via the restored stepping stone, got {path.Steps.Count(s => s.Action == NavigationActionKind.Jump)}");
+
+            // Redundant dead-end tiny perch on platform-a must have all auto jump/drop links pruned.
+            for (var t = 0; t < data.Mesh.GetMaxTiles(); ++t)
+            {
+                var tile = data.Mesh.GetTile(t);
+
+                if (tile?.data?.polys == null)
+                    continue;
+
+                for (var p = 0; p < tile.data.header.polyCount; ++p)
+                {
+                    var poly = tile.data.polys[p];
+
+                    if (poly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION ||
+                        poly.vertCount < 2)
+                        continue;
+
+                    var area = (NavmeshArea)poly.GetArea();
+
+                    if (area is not (NavmeshArea.GeneratedDropDown or NavmeshArea.GeneratedUpwardJump))
+                        continue;
+
+                    for (var endIdx = 0; endIdx < 2; ++endIdx)
+                    {
+                        var vx = tile.data.verts[(poly.verts[endIdx] * 3) + 0];
+                        var vy = tile.data.verts[(poly.verts[endIdx] * 3) + 1];
+                        var vz = tile.data.verts[(poly.verts[endIdx] * 3) + 2];
+
+                        var touchesDeadEndPerch =
+                            vx >= 5.8f  && vx <= 9.7f  &&
+                            vz >= 15.0f && vz <= 19.0f &&
+                            vy >= 0.8f  && vy <= 1.7f;
+
+                        Assert.False(touchesDeadEndPerch, $"Redundant dead-end perch link should have been pruned: ({vx:F2}, {vy:F2}, {vz:F2})");
+                    }
+                }
+            }
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundNavBuilderDropsPhantomFloorInsideClosedSolidShellButKeepsInwardNormalRoom()
+    {
+        const ulong mat = 0x7005UL;
+        var scene = new BuildScene();
+
+        // Large continuous ground floor Y=0.
+        scene.Meshes.Add("ground", CreateBoxMesh(MeshType.FileMesh, new(-20f, -1f, -20f), new(20f, 0f, 20f), mat));
+
+        // Closed outward-normal solid rock shell (8m x 5m x 8m) resting on Y=0: interior Y=0 floor is trapped inside solid geometry and must be culled.
+        scene.Meshes.Add("solid-rock", CreateBoxMesh(MeshType.FileMesh, new(-10f, -0.5f, -4f), new(-2f, 4.5f, 4f), mat));
+
+        // Closed inward-normal indoor room (8m x 5m x 8m) resting on Y=0: faces point inward toward the room, so its floor must remain walkable.
+        scene.Meshes.Add("indoor-room", CreateInwardBoxMesh(MeshType.FileMesh, new(4f, -0.5f, -4f), new(12f, 4.5f, 4f), mat));
+
+        var data = new GroundNavBuilder().Build("test-inside-solid-filter", scene, new());
+
+        try
+        {
+            var query = new GroundSpatialQuery();
+
+            // Phantom floor trapped inside the closed outward-normal rock must be culled.
+            Assert.False(query.IsPointOnMesh(data, new(-6f, 0.1f, 0f), 0.5f),
+                "Expected phantom floor inside closed outward-normal solid shell to be culled");
+
+            // Outdoor ground and the roof top of the solid rock must remain walkable.
+            Assert.True(query.IsPointOnMesh(data, new(-15f, 0.1f, 0f), 0.5f),
+                "Expected outdoor ground to remain walkable");
+            Assert.True(query.IsPointOnMesh(data, new(-6f, 4.6f, 0f), 0.5f),
+                "Expected top of closed rock shell to remain walkable");
+
+            // Floor inside an inward-normal room must remain walkable.
+            Assert.True(query.IsPointOnMesh(data, new(8f, 0.1f, 0f), 0.5f),
+                "Expected floor inside inward-normal indoor room to remain walkable");
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundNavBuilderDropsBuriedTerrainSheetButKeepsOpenBridgeCavernAndThinCeilingRoom()
+    {
+        const ulong mat = 0x7004UL;
+        var scene = new BuildScene();
+
+        // Keep everything cleanly inside tile (16, 16) [0..64 x 0..64].
+        // 1. Flat single-sided Terrain surface at Y=6.0 (X: 2..62, Z: 2..62).
+        scene.Meshes.Add("terrain-surface", CreateQuadMesh(MeshType.Terrain, 2f, 62f, 2f, 62f, 6.0f, 0x7007UL));
+
+        // 2. Buried sunken Terrain rock-skirt at Y=2.0 (X: 14..30, Z: 14..30) directly under the flat terrain surface,
+        //    with open void on all 4 horizontal sides (like Shaaloani tr*.pcb sunken mesa skirts). Must be culled.
+        scene.Meshes.Add("buried-terrain-skirt", CreateQuadMesh(MeshType.Terrain, 14f, 30f, 14f, 30f, 2.0f, mat));
+
+        // 3. Real subterranean cavern at Y=2.0 (X: 38..54, Z: 14..30) beneath the same flat terrain, WITH a downward-facing
+        //    cavern ceiling at Y=5.2 (front-face hit from below). Must remain walkable.
+        scene.Meshes.Add("cavern-floor", CreateQuadMesh(MeshType.Terrain, 38f, 54f, 14f, 30f, 2.0f, mat));
+        scene.Meshes.Add("cavern-ceiling", CreateDownwardQuadMesh(MeshType.Terrain, 36f, 56f, 12f, 32f, 5.2f, mat));
+
+        // 4. Open-air paper-thin single-sided bridge at Y=9.5 (X: 8..24, Z: 38..54) above the Y=6.0 terrain:
+        //    ground underneath connects walkably to open sky and must remain walkable.
+        scene.Meshes.Add("thin-bridge", CreateQuadMesh(MeshType.FileMesh, 8f, 24f, 38f, 54f, 9.5f, mat));
+
+        // 5. Sealed inward-normal room (X: 36..52, Z: 38..54, Y: 6..9.5) with inward walls and a paper-thin single-sided
+        //    FileMesh ceiling (no downward-facing ceiling): must remain walkable because walls face inward (not Terrain).
+        scene.Meshes.Add("thin-ceiling-room-walls", CreateInwardOpenTopBoxMesh(MeshType.FileMesh, new(36f, 5.5f, 38f), new(52f, 9.5f, 54f), mat));
+        scene.Meshes.Add("thin-ceiling-room-roof", CreateQuadMesh(MeshType.FileMesh, 36f, 52f, 38f, 54f, 9.5f, mat));
+
+        var data = new GroundNavBuilder().Build("test-buried-terrain-and-overhangs", scene, new());
+
+        try
+        {
+            var query = new GroundSpatialQuery();
+
+            // Buried single-sided terrain skirt under flat terrain must be culled.
+            Assert.False(query.IsPointOnMesh(data, new(22f, 2.1f, 22f), 0.5f),
+                "Expected buried terrain skirt underneath flat terrain to be culled");
+
+            // Upper flat terrain directly above the buried skirt must remain walkable.
+            Assert.True(query.IsPointOnMesh(data, new(22f, 6.1f, 22f), 0.5f),
+                "Expected surface terrain above buried skirt to remain walkable");
+
+            // Real cavern with downward-facing ceiling beneath terrain must remain walkable.
+            Assert.True(query.IsPointOnMesh(data, new(46f, 2.1f, 22f), 0.5f),
+                "Expected cavern floor under downward-facing ceiling to remain walkable");
+
+            // Ground underneath an open-air single-sided bridge and the bridge top must both remain walkable.
+            Assert.True(query.IsPointOnMesh(data, new(16f, 6.1f, 46f), 0.5f),
+                "Expected walkable ground underneath open-air thin bridge to remain walkable");
+            Assert.True(query.IsPointOnMesh(data, new(16f, 9.6f, 46f), 0.5f),
+                "Expected top of thin bridge to remain walkable");
+
+            // Inward-normal room even with a single-sided FileMesh ceiling must remain walkable.
+            Assert.True(query.IsPointOnMesh(data, new(44f, 6.1f, 46f), 0.5f),
+                "Expected inward-normal room with single-sided FileMesh ceiling to remain walkable");
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundNavBuilderDropsPhantomFloorInsideWideSolidRockBeyond16m()
+    {
+        const ulong mat = 0x7004UL;
+        var scene = new BuildScene();
+
+        // Tile (16, 16) ground Y=0 with a 36m x 36m closed outward-normal rock shell (> 16m half-width).
+        scene.Meshes.Add("ground", CreateQuadMesh(MeshType.Terrain, 2f, 62f, 2f, 62f, 0f, 0x7007UL));
+        scene.Meshes.Add("wide-rock", CreateBoxMesh(MeshType.FileMesh, new(14f, -0.5f, 14f), new(50f, 6.0f, 50f), mat));
+
+        var data = new GroundNavBuilder().Build("test-wide-solid-rock", scene, new());
+
+        try
+        {
+            var query = new GroundSpatialQuery();
+
+            // Center of 36m x 36m solid rock is 18m from every wall (> old 16m ray reach); must still be culled.
+            Assert.False(query.IsPointOnMesh(data, new(32f, 0.1f, 32f), 0.5f),
+                "Expected phantom floor inside 36m-wide solid rock shell to be culled");
+
+            // Exterior ground and rock roof top must remain walkable.
+            Assert.True(query.IsPointOnMesh(data, new(8f, 0.1f, 32f), 0.5f),
+                "Expected exterior ground to remain walkable");
+            Assert.True(query.IsPointOnMesh(data, new(32f, 6.1f, 32f), 0.5f),
+                "Expected top of 36m-wide rock shell to remain walkable");
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundNavBuilderDropsDeepBuriedObjectUnderTerrainButKeepsCavernAndHighRoofBridge()
+    {
+        const ulong rockMat  = 0x7004UL;
+        const ulong floorMat = 0x7001UL;
+        var scene = new BuildScene();
+
+        // Everything inside tile (16, 16) [0..64 x 0..64], plus overlapping terrain margins (like FFXIV tr*.pcb).
+        // 1. Upper forest terrain surface at Y=+35.0 spanning the full tile + neighbor overlap.
+        scene.Meshes.Add("upper-forest", CreateQuadMesh(MeshType.Terrain, -64f, 128f, -64f, 128f, 35.0f, 0x7002UL));
+
+        // 2. Real underground cavern at Y=-18.0 (X: 8..26, Z: 8..26) WITH a downward-facing ceiling at Y=-11.0
+        //    (modeled after Rak'tika n4f5 underground ruins, 53m beneath the upper forest). Must remain walkable.
+        scene.Meshes.Add("cavern-floor", CreateQuadMesh(MeshType.Terrain, 8f, 26f, 8f, 26f, -18.0f, floorMat));
+        scene.Meshes.Add("cavern-ceiling", CreateDownwardQuadMesh(MeshType.Terrain, 6f, 28f, 6f, 28f, -11.0f, rockMat));
+
+        // 3. Buried rock prop sitting at Y=-18.0 (X: 38..48, Z: 10..20) OUTSIDE the cavern walls, 53m beneath
+        //    the single-sided upper forest terrain (no downward ceiling above it). Must be culled.
+        scene.Meshes.Add("buried-rock-prop", CreateBoxMesh(MeshType.FileMesh, new(38f, -20.0f, 10f), new(48f, -18.0f, 20f), rockMat));
+
+        // 4. Separate tile (18, 16) [128..192 x 0..64]: real city bridge at Y=44.0 (X: 157..163, Z: 10..24)
+        //    with front-face side railings (5.6m wide) sitting 32m beneath a finite Y=76.0 single-sided
+        //    tower roof cap (modeled after Limsa Lominsa Upper Decks Mizzenmast bridge). Must remain walkable.
+        scene.Meshes.Add("city-bridge", CreateBoxMesh(MeshType.FileMesh, new(157f, 43.0f, 10f), new(163f, 44.0f, 24f), rockMat));
+        scene.Meshes.Add("city-rail-w", CreateBoxMesh(MeshType.FileMesh, new(156.5f, 44.0f, 10f), new(157.2f, 48.0f, 24f), 0x2000UL));
+        scene.Meshes.Add("city-rail-e", CreateBoxMesh(MeshType.FileMesh, new(162.8f, 44.0f, 10f), new(163.5f, 48.0f, 24f), 0x2000UL));
+        scene.Meshes.Add("city-tower-roof", CreateQuadMesh(MeshType.Terrain, 140f, 180f, 14f, 54f, 76.0f, rockMat));
+
+        var data = new GroundNavBuilder().Build("test-deep-buried-rock-and-city-bridge", scene, new());
+
+        try
+        {
+            var query = new GroundSpatialQuery();
+
+            // Buried rock prop 53m beneath single-sided forest terrain must be culled.
+            Assert.False(query.IsPointOnMesh(data, new(43f, -17.9f, 15f), 0.5f),
+                "Expected deep buried rock prop beneath single-sided terrain to be culled");
+
+            // Real cavern floor beneath downward-facing ceiling and upper forest surface must remain walkable.
+            Assert.True(query.IsPointOnMesh(data, new(17f, -17.9f, 17f), 0.5f),
+                "Expected real underground cavern floor under downward-facing ceiling to remain walkable");
+            Assert.True(query.IsPointOnMesh(data, new(43f, 35.1f, 15f), 0.5f),
+                "Expected upper forest surface terrain to remain walkable");
+
+            // High city bridge beneath finite single-sided tower roof cap must remain walkable.
+            Assert.True(query.IsPointOnMesh(data, new(160f, 44.1f, 17f), 0.5f),
+                "Expected city bridge with front-face railings beneath high tower roof to remain walkable");
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void CollisionMaterialShouldIncludeCollisionBoxFollowsClientRules()
+    {
+        const ulong staticSolid = 0x2000UL;
+        const ulong staticWall  = 0x202411UL; // has both 0x400 and 0x10 -> NOT conditional
+        const ulong condBody    = 0x2400UL;   // has 0x400 without 0x10 -> conditional body
+        const ulong mapRange0   = 0x2002000UL;
+
+        Assert.False(CollisionMaterial.IsConditional(staticSolid));
+        Assert.False(CollisionMaterial.IsConditional(staticWall));
+        Assert.True(CollisionMaterial.IsConditional(condBody));
+        Assert.True(CollisionMaterial.IsConditionalBody(condBody));
+
+        // IDA-verified: 0x2000000 (MapRange0) is only conditional on ContentDirector trigger tables, NOT unconditionally unwalkable.
+        Assert.Equal(PrimitiveFlags.None, CollisionMaterial.GetFlags(mapRange0));
+
+        // Static colliders follow live IsColliderActive + layer bit 0 when loaded, and ActiveByDefault when unloaded.
+        Assert.True(CollisionMaterial.ShouldIncludeCollisionBox(staticWall, true,  true,  1UL,  true,  false));
+        Assert.True(CollisionMaterial.ShouldIncludeCollisionBox(staticWall, true,  true,  0x43UL, true, false));
+        Assert.False(CollisionMaterial.ShouldIncludeCollisionBox(staticWall, true, false, 1UL,  true,  false));
+        Assert.False(CollisionMaterial.ShouldIncludeCollisionBox(staticWall, true, true,  2UL,  true,  false));
+        Assert.True(CollisionMaterial.ShouldIncludeCollisionBox(staticSolid, false, false, 0UL, true,  false));
+        Assert.False(CollisionMaterial.ShouldIncludeCollisionBox(staticSolid, false, false, 0UL, false, false));
+
+        // Conditional (0x400) body colliders: live state when loaded, closed-door-only when unloaded, never baked for dynamic CE arenas.
+        Assert.True(CollisionMaterial.ShouldIncludeCollisionBox(condBody, true,  true,  1UL, true,  false));
+        Assert.False(CollisionMaterial.ShouldIncludeCollisionBox(condBody, true, false, 1UL, true,  false));
+        Assert.True(CollisionMaterial.ShouldIncludeCollisionBox(condBody, false, false, 0UL, true,  isClosedDoor: true));
+        Assert.False(CollisionMaterial.ShouldIncludeCollisionBox(condBody, false, false, 0UL, true, isClosedDoor: false));
+        Assert.False(CollisionMaterial.ShouldIncludeCollisionBox(condBody, true, true,  1UL, true,  false, isDynamicEncounterArena: true));
+    }
+
+    private static Mesh CreateInwardBoxMesh
+    (
+        MeshType meshType,
+        Vector3  min,
+        Vector3  max,
+        ulong    material
+    )
+    {
+        var box = CreateBoxMesh(meshType, min, max, material);
+
+        foreach (var part in box.Parts)
+        {
+            for (var i = 0; i < part.Primitives.Count; ++i)
+            {
+                var p = part.Primitives[i];
+                part.Primitives[i] = new(p.V1, p.V3, p.V2, p.Flags, p.Material);
+            }
+        }
+
+        return box;
+    }
+
+    private static Mesh CreateInwardOpenTopBoxMesh
+    (
+        MeshType meshType,
+        Vector3  min,
+        Vector3  max,
+        ulong    material
+    )
+    {
+        var box = CreateInwardBoxMesh(meshType, min, max, material);
+
+        foreach (var part in box.Parts)
+        {
+            part.Primitives.RemoveAll(p =>
+                MathF.Abs(part.Vertices[p.V1].Y - max.Y) < 1e-4f &&
+                MathF.Abs(part.Vertices[p.V2].Y - max.Y) < 1e-4f &&
+                MathF.Abs(part.Vertices[p.V3].Y - max.Y) < 1e-4f);
+        }
+
+        return box;
+    }
+
     private static void AssertStepChainContinuous
     (
         IReadOnlyList<NavigationStep> steps

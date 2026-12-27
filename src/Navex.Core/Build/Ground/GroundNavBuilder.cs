@@ -790,7 +790,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
                     }
 
                     var hasWalkableCandidate = HasWalkableCandidate(part, instance, pretransformed, spec.WalkableNormalThresholdSq);
-                    var job                  = new GroundRasterizer.TileJob(part, instance, worldBounds, pretransformed, hasWalkableCandidate);
+                    var job                  = new GroundRasterizer.TileJob(part, instance, worldBounds, pretransformed, hasWalkableCandidate, mesh.MeshType);
 
                     for (var z = minZ; z <= maxZ; ++z)
                     {
@@ -992,8 +992,29 @@ public sealed class GroundNavBuilder : IGroundBuilder
         RcRegions.BuildDistanceField(telemetry, chf);
         RcRegions.BuildRegions(telemetry, chf, REGION_MIN_AREA, REGION_MERGE_AREA, scratch.WatershedWorkspace);
 
+        HashSet<int>? protectedRegions = null;
+
         if (forceWalkableSpans != null)
+        {
             RestoreSmallForceWalkableRegions(chf, forceWalkableSpans);
+            protectedRegions = [];
+
+            for (var i = 0; i < forceWalkableSpans.Count; ++i)
+            {
+                var reg = chf.spans[forceWalkableSpans[i].SpanIndex].reg;
+
+                if (reg != 0)
+                    protectedRegions.Add(reg);
+            }
+        }
+
+        GroundInsideSolidFilter.DropRegionsInsideSolids
+        (
+            CollectionsMarshal.AsSpan(jobs),
+            chf,
+            protectedRegions,
+            scratch.EnsureVertexBuffer
+        );
         var t4           = Stopwatch.GetTimestamp();
         var regionsTicks = t4 - t3;
 
@@ -1081,11 +1102,36 @@ public sealed class GroundNavBuilder : IGroundBuilder
         var upwardJumpTicks = 0L;
         var acceptedLinks   = new HashSet<LinkDedupeKey>();
 
+        List<DropDownLinkGenerator.DropDownLink>?    dropDownLinks = null;
+        List<UpwardJumpLinkGenerator.UpwardJumpLink>? upwardLinks   = null;
+
         if (options.GenerateDropDownLinks)
         {
-            var linkStart     = Stopwatch.GetTimestamp();
-            var dropDownLinks = DropDownLinkGenerator.Generate(shf, chf, pmesh);
+            var linkStart = Stopwatch.GetTimestamp();
+            dropDownLinks = DropDownLinkGenerator.Generate(shf, chf, pmesh);
+            dropDownTicks = Stopwatch.GetTimestamp() - linkStart;
+        }
 
+        if (options.GenerateUpwardJumpLinks)
+        {
+            var linkStart   = Stopwatch.GetTimestamp();
+            upwardLinks     = UpwardJumpLinkGenerator.Generate(shf, chf, pmesh);
+            upwardJumpTicks = Stopwatch.GetTimestamp() - linkStart;
+        }
+
+        if (dropDownLinks is { Count: > 0 } || upwardLinks is { Count: > 0 })
+        {
+            GroundPerchPruner.Prune
+            (
+                pmesh,
+                protectedRegions,
+                dropDownLinks ?? [],
+                upwardLinks   ?? []
+            );
+        }
+
+        if (dropDownLinks != null)
+        {
             foreach (var link in dropDownLinks)
             {
                 var key = new LinkDedupeKey
@@ -1115,15 +1161,10 @@ public sealed class GroundNavBuilder : IGroundBuilder
                     ))
                     dropDownCount++;
             }
-
-            dropDownTicks = Stopwatch.GetTimestamp() - linkStart;
         }
 
-        if (options.GenerateUpwardJumpLinks)
+        if (upwardLinks != null)
         {
-            var linkStart   = Stopwatch.GetTimestamp();
-            var upwardLinks = UpwardJumpLinkGenerator.Generate(shf, chf, pmesh);
-
             foreach (var link in upwardLinks)
             {
                 var key = new LinkDedupeKey
@@ -1153,8 +1194,6 @@ public sealed class GroundNavBuilder : IGroundBuilder
                     ))
                     upwardJumpCount++;
             }
-
-            upwardJumpTicks = Stopwatch.GetTimestamp() - linkStart;
         }
 
         var detourStart = Stopwatch.GetTimestamp();

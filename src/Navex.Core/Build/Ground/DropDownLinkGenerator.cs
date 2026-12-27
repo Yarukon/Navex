@@ -235,6 +235,7 @@ internal static class DropDownLinkGenerator
                             chf,
                             startWx,
                             startWz,
+                            startY,
                             dirX,
                             dirZ,
                             tanX,
@@ -247,6 +248,7 @@ internal static class DropDownLinkGenerator
                             minDropVoxels,
                             maxDropVoxels,
                             clearanceVoxels,
+                            walkableClimbVoxels,
                             groundToleranceVoxels,
                             bodyRadiusVoxels,
                             maxLipStepUpVoxels,
@@ -618,6 +620,7 @@ internal static class DropDownLinkGenerator
         RcCompactHeightfield chf,
         float                startWx,
         float                startWz,
+        int                  startY,
         float                dirX,
         float                dirZ,
         float                tanX,
@@ -630,6 +633,7 @@ internal static class DropDownLinkGenerator
         int                  minDropVoxels,
         int                  maxDropVoxels,
         int                  clearanceVoxels,
+        int                  walkableClimbVoxels,
         int                  groundToleranceVoxels,
         int                  bodyRadiusVoxels,
         int                  maxLipStepUpVoxels,
@@ -709,6 +713,25 @@ internal static class DropDownLinkGenerator
                         groundToleranceVoxels,
                         bodyRadiusVoxels,
                         maxLipStepUpVoxels
+                    ))
+                    continue;
+
+                if (!HeightfieldLinkReplayValidator.ValidateDrop
+                    (
+                        shf,
+                        chf,
+                        startWx,
+                        startWz,
+                        startY,
+                        dirX,
+                        dirZ,
+                        tanX,
+                        tanZ,
+                        lipStep,
+                        lipY,
+                        nSpan.y,
+                        clearanceVoxels,
+                        walkableClimbVoxels
                     ))
                     continue;
 

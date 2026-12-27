@@ -802,6 +802,25 @@ internal static class UpwardJumpLinkGenerator
                 ))
                 continue;
 
+            if (!HeightfieldLinkReplayValidator.ValidateUpwardJump
+                (
+                    shf,
+                    chf,
+                    candWx,
+                    candWz,
+                    cand.Y,
+                    jumpX,
+                    jumpZ,
+                    tanX,
+                    tanZ,
+                    cand.TotalSteps * cs,
+                    landY,
+                    cand.HorizontalSpeed,
+                    clearanceVoxels,
+                    footMarginVoxels
+                ))
+                continue;
+
             takeoffWx = candWx;
             takeoffWz = candWz;
             takeoffY  = cand.Y;

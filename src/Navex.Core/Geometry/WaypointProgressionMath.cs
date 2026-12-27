@@ -278,6 +278,85 @@ public static class WaypointProgressionMath
     }
 
     /// <summary>
+    ///     When a character overshoots a <see cref="NavigationActionKind.Drop" /> landing (such as a narrow mid-cliff perch)
+    ///     and touches down strictly below <c>steps[dropStepIndex].End.Y</c>, checks whether they already landed on a later
+    ///     lower step of the same ground path so execution can advance seamlessly without walking back or replanning.
+    /// </summary>
+    public static bool TryResolveDropOvershootAdvanceIndex
+    (
+        IGroundSpatialQuery           groundQuery,
+        GroundNavData?                ground,
+        IReadOnlyList<NavigationStep> steps,
+        int                           dropStepIndex,
+        Vector3                       currentPosition,
+        out int                       nextIndex,
+        float                         overshootBelowDy = 1.25f
+    )
+    {
+        nextIndex = dropStepIndex;
+
+        if (dropStepIndex < 0 || dropStepIndex >= steps.Count)
+            return false;
+
+        var dropStep = steps[dropStepIndex];
+
+        if (dropStep.Action != NavigationActionKind.Drop ||
+            currentPosition.Y >= dropStep.End.Y - overshootBelowDy)
+            return false;
+
+        var flatCurr = currentPosition with { Y = 0f };
+        var maxIndex = Math.Min(steps.Count - 1, dropStepIndex + 6);
+
+        for (var k = dropStepIndex + 1; k <= maxIndex; ++k)
+        {
+            var candidate = steps[k];
+
+            if (candidate.Action is not (NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Land or NavigationActionKind.Jump))
+                break;
+
+            if (MathF.Abs(candidate.End.Y - currentPosition.Y) <= 1.5f)
+            {
+                var flatEnd = candidate.End with { Y = 0f };
+
+                if (Vector3.DistanceSquared(flatCurr, flatEnd) <= 1.2f * 1.2f)
+                {
+                    nextIndex = k + 1;
+                    return true;
+                }
+
+                if (k + 1 < steps.Count &&
+                    CanSkipGroundStep(groundQuery, ground, currentPosition, candidate, steps[k + 1]))
+                {
+                    nextIndex = k + 1;
+                    return true;
+                }
+
+                if (candidate.Action == NavigationActionKind.Walk)
+                {
+                    var flatStart = candidate.Start with { Y = 0f };
+
+                    if (DistanceToLineSegment(flatCurr, flatStart, flatEnd) <= 2.5f &&
+                        (ground == null || groundQuery.HasLineOfSight(ground, currentPosition, candidate.End)))
+                    {
+                        nextIndex = k;
+                        return true;
+                    }
+                }
+            }
+
+            if (candidate.Action == NavigationActionKind.Jump &&
+                MathF.Abs(candidate.Start.Y - currentPosition.Y) <= 1.2f &&
+                Vector3.DistanceSquared(flatCurr, candidate.Start with { Y = 0f }) <= 2.0f * 2.0f)
+            {
+                nextIndex = k;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     ///     Computes the distances to the landing node at which a jump should launch.
     ///     A finite <paramref name="landingDepth" /> is the walkable depth past that node; launch moves back when the arc would overshoot it.
     /// </summary>
