@@ -23,6 +23,13 @@ public enum JumpLandingFailureOutcome
     FailedRepath
 }
 
+public enum TransferDriveAction
+{
+    MoveToEntry,
+    MoveToExit,
+    RepathFromExit
+}
+
 public readonly record struct StandingAccelerateDiagnostics
 (
     float TravelNow,
@@ -1400,4 +1407,183 @@ public static class WaypointProgressionMath
     ) => flatten ?
              new(value.X, 0, value.Z) :
              value;
+
+    public static bool IsTransferStepReached
+    (
+        NavigationStep step,
+        Vector3        currentPos,
+        Vector3        prevPos,
+        float          tolerance,
+        bool           isFinalStep,
+        bool           isInputLocked,
+        bool           transferEngaged,
+        Vector3?       nextStepEnd = null
+    )
+    {
+        if (isInputLocked)
+            return false;
+
+        var distStartSq = Vector3.DistanceSquared(currentPos, step.Start);
+        var distEndSq   = Vector3.DistanceSquared(currentPos, step.End);
+        var onExitSide  = distEndSq < distStartSq;
+        var dyEnd       = MathF.Abs(step.End.Y - currentPos.Y);
+
+        var flatCurr  = currentPos with { Y = 0f };
+        var flatPrev  = prevPos with { Y = 0f };
+        var flatEnd   = step.End with { Y = 0f };
+        var distEndXZ = Vector3.Distance(flatCurr, flatEnd);
+        var segDistXZ = DistanceToLineSegment(flatEnd, flatPrev, flatCurr);
+
+        if (isFinalStep)
+        {
+            var finalRadius = MathF.Max(1.0f, tolerance);
+            return dyEnd <= 2.0f &&
+                   (distEndXZ <= finalRadius || segDistXZ <= finalRadius);
+        }
+
+        var directRadius = MathF.Max(1.5f, tolerance);
+
+        if ((onExitSide || transferEngaged) &&
+            dyEnd <= 2.5f                   &&
+            (distEndXZ <= directRadius || segDistXZ <= directRadius))
+            return true;
+
+        if (!onExitSide ||
+            dyEnd > 3.5f)
+            return false;
+
+        var transferLength = Vector3.Distance(step.Start, step.End);
+        var exitRadius     = MathF.Max(directRadius, MathF.Min(3.5f, transferLength * 0.40f));
+
+        if (distEndXZ <= exitRadius ||
+            segDistXZ <= exitRadius)
+            return true;
+
+        return HasPassedJumpLanding(currentPos, step.Start, step.End, nextStepEnd, 6.0f, 2.5f);
+    }
+
+    public static bool TryResolveUpcomingTransferAdvanceIndex
+    (
+        IReadOnlyList<NavigationStep> steps,
+        int                           stepIndex,
+        Vector3                       currentPos,
+        Vector3                       prevPos,
+        bool                          isInputLocked,
+        out int                       nextIndex,
+        out bool                      enteredTransferLock
+    )
+    {
+        nextIndex           = stepIndex;
+        enteredTransferLock = false;
+
+        if (stepIndex < 0 ||
+            stepIndex >= steps.Count)
+            return false;
+
+        var maxLookahead = Math.Min(steps.Count - 1, stepIndex + 3);
+        var transferIdx  = -1;
+
+        for (var i = stepIndex; i <= maxLookahead; ++i)
+        {
+            var action = steps[i].Action;
+
+            if (action is NavigationActionKind.Teleport or NavigationActionKind.ClientPath)
+            {
+                transferIdx = i;
+                break;
+            }
+
+            if (action is not (NavigationActionKind.Walk or NavigationActionKind.Drop or NavigationActionKind.Jump))
+                break;
+        }
+
+        if (transferIdx <= stepIndex)
+            return false;
+
+        var transfer = steps[transferIdx];
+        var isFinal  = transferIdx == steps.Count - 1;
+        var nextEnd  = transferIdx + 1 < steps.Count ?
+                           steps[transferIdx + 1].End :
+                           (Vector3?)null;
+
+        var distStartSq = Vector3.DistanceSquared(currentPos, transfer.Start);
+        var distEndSq   = Vector3.DistanceSquared(currentPos, transfer.End);
+
+        if (isInputLocked)
+        {
+            var dxStart = transfer.Start.X - currentPos.X;
+            var dzStart = transfer.Start.Z - currentPos.Z;
+            var dyStart = MathF.Abs(transfer.Start.Y - currentPos.Y);
+
+            if (((dxStart * dxStart) + (dzStart * dzStart) <= 6.0f * 6.0f && dyStart <= 3.5f) ||
+                distEndSq < distStartSq)
+            {
+                nextIndex           = transferIdx;
+                enteredTransferLock = true;
+                return true;
+            }
+
+            return false;
+        }
+
+        var tol = isFinal ?
+                      MathF.Max(0.05f, transfer.Tolerance) :
+                      MathF.Max(0.25f, transfer.Tolerance);
+
+        if (IsTransferStepReached(transfer, currentPos, prevPos, tol, isFinal, false, false, nextEnd))
+        {
+            nextIndex = transferIdx + 1;
+            return true;
+        }
+
+        if (distEndSq < distStartSq)
+        {
+            var dxEnd = transfer.End.X - currentPos.X;
+            var dzEnd = transfer.End.Z - currentPos.Z;
+            var dyEnd = MathF.Abs(transfer.End.Y - currentPos.Y);
+
+            if ((dxEnd * dxEnd) + (dzEnd * dzEnd) <= 8.0f * 8.0f &&
+                dyEnd                             <= 4.0f)
+            {
+                nextIndex           = transferIdx;
+                enteredTransferLock = true;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static TransferDriveAction ResolveTransferDriveAction
+    (
+        NavigationStep step,
+        Vector3        currentPos,
+        bool           isFinalStep
+    )
+    {
+        var distStartSq = Vector3.DistanceSquared(currentPos, step.Start);
+        var distEndSq   = Vector3.DistanceSquared(currentPos, step.End);
+
+        if (distEndSq < distStartSq)
+        {
+            var dxEnd = step.End.X - currentPos.X;
+            var dzEnd = step.End.Z - currentPos.Z;
+            var dyEnd = MathF.Abs(step.End.Y - currentPos.Y);
+
+            return isFinalStep                                    &&
+                   (dxEnd * dxEnd) + (dzEnd * dzEnd) <= 8.0f * 8.0f &&
+                   dyEnd                             <= 2.5f ?
+                       TransferDriveAction.MoveToExit :
+                       TransferDriveAction.RepathFromExit;
+        }
+
+        var dxStart = step.Start.X - currentPos.X;
+        var dzStart = step.Start.Z - currentPos.Z;
+        var entryRadius = step.Action == NavigationActionKind.ClientPath ?
+                              0.35f :
+                              0.50f;
+        return (dxStart * dxStart) + (dzStart * dzStart) > entryRadius * entryRadius ?
+                   TransferDriveAction.MoveToEntry :
+                   TransferDriveAction.MoveToExit;
+    }
 }

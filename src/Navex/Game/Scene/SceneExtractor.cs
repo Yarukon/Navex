@@ -16,6 +16,7 @@ namespace Navex.Game.Scene;
 public class SceneExtractor : BuildScene
 {
     private readonly IDataManager dataManager;
+    public SceneDefinition Definition { get; }
     private const    string       KEY_ANALYTIC_BOX          = "<box>";
     private const    string       KEY_ANALYTIC_SPHERE       = "<sphere>";
     private const    string       KEY_ANALYTIC_CYLINDER     = "<cylinder>";
@@ -50,6 +51,7 @@ public class SceneExtractor : BuildScene
         IDataManager    dataManager
     )
     {
+        Definition                        = scene;
         this.dataManager                  = dataManager;
         Meshes[KEY_ANALYTIC_BOX]          = CreateBuiltinMesh(MeshBox,           MeshType.AnalyticShape);
         Meshes[KEY_ANALYTIC_SPHERE]       = CreateBuiltinMesh(MeshSphere,        MeshType.AnalyticShape);

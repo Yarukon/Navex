@@ -1,6 +1,7 @@
 using System.Numerics;
 using DotRecast.Detour;
 using Navex.Core.Build;
+using Navex.Core.Build.Abstractions;
 using Navex.Core.Build.Enums;
 using Navex.Core.Build.Flight;
 using Navex.Core.Build.Ground;
@@ -4496,6 +4497,126 @@ public sealed class NavigationEngineTests
             Assert.Equal(PathfindStatus.Complete, path.Status);
             Assert.Contains(path.Steps, s => s.Action == NavigationActionKind.Drop);
             AssertStepChainContinuous(path.Steps);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void ClientPathWithBlockedEntryPadWalksToEdgeAndDrivesIntoTriggerCenter()
+    {
+        // 模拟宇宙探索飞线出发台：前后两条通道中间是绿色触发踏板，被 ForceUnwalkable 盒阻挡，
+        // 普通短路径不得直接穿过出发踏板；需要乘飞线前往远端落台时，先走到坡道前沿，再直驱踏板中心触发。
+        var scene = new BuildScene();
+        scene.Meshes["pad_lane"] = CreateBoxMesh(MeshType.FileMesh, new(-1.4f, -0.5f, -6f), new(1.4f, 0f, 6f), 0x2000UL);
+        scene.Meshes["blocker"]  = CreateBoxMesh(MeshType.AnalyticShape, new(-1.5f, -2.3f, -3.41f), new(1.5f, 5.2f, 0.19f), 0x2000UL);
+        scene.Meshes["blocker"].Instances[0].ForceSetPrimFlags = PrimitiveFlags.ForceUnwalkable;
+        scene.Meshes["arrival"]  = CreateBoxMesh(MeshType.FileMesh, new(36f, -0.5f, -29f), new(44f, 0f, -21f), 0x2000UL);
+
+        var options = new GroundBuildOptions
+        {
+            GenerateDropDownLinks   = false,
+            GenerateUpwardJumpLinks = false
+        };
+        var data = new GroundNavBuilder().Build("test-cosmoliner-blocked-pad", scene, options);
+
+        try
+        {
+            var padCenter = new Vector3(0f, 0f, -1.06f);
+            var arrival   = new Vector3(40f, 0f, -25f);
+            var links     = new LogicalLinkSet([new(1001, padCenter, arrival, LogicalLinkKind.ClientPath, false, 0f, 0.5f)]);
+            var query     = new GroundSpatialQuery();
+            var planner   = new GroundPlanner();
+
+            Assert.True(query.IsPointOnMesh(data, new(0f, 0.1f, 4.5f)));
+            Assert.True(query.IsPointOnMesh(data, new(0f, 0.1f, -4.5f)));
+            Assert.False(query.IsPointOnMesh(data, padCenter));
+
+            // 1) 普通短路径不能直接穿过被阻挡的绿色踏板
+            var walkAcross = planner.Plan(data, links, new(new(0f, 0.1f, 4.5f), new(0f, 0.1f, -4.5f)));
+            Assert.NotEqual(PathfindStatus.Complete, walkAcross.Status);
+
+            // 2) 前往远端落台应正常走 ClientPath：Walk 停在阻挡盒前沿，随后 ClientPath.Start 指向触发踏板正中心
+            var ride = planner.Plan(data, links, new(new(0f, 0.1f, 4.5f), arrival));
+            Assert.Equal(PathfindStatus.Complete, ride.Status);
+
+            var clientPathIdx = -1;
+            for (var i = 0; i < ride.Steps.Count; ++i)
+            {
+                if (ride.Steps[i].Action == NavigationActionKind.ClientPath)
+                {
+                    clientPathIdx = i;
+                    break;
+                }
+            }
+
+            Assert.True(clientPathIdx > 0, "Expected Walk step before ClientPath step");
+            var walkBefore = ride.Steps[clientPathIdx - 1];
+            var rideStep   = ride.Steps[clientPathIdx];
+
+            Assert.Equal(NavigationActionKind.Walk, walkBefore.Action);
+            Assert.True(walkBefore.End.Z > 0.2f, $"Expected approach walk to stop before blocked pad, got Z={walkBefore.End.Z:F2}");
+            Assert.InRange(rideStep.Start.X, padCenter.X - 0.05f, padCenter.X + 0.05f);
+            Assert.InRange(rideStep.Start.Z, padCenter.Z - 0.05f, padCenter.Z + 0.05f);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
+    [Fact]
+    public void GroundPlannerShortcutHeuristicFindsOptimalMultiHopClientPathAndKeepsDirectWalkWhenFaster()
+    {
+        // 构建类似宇宙探索的多站点星网：4 个相距数百米的站台由多条双向 ClientPath 连接，
+        // 验证快捷边感知启发式能精准找到最优多跳飞线，且近距离直走更快时不会误绕飞线。
+        var scene = new BuildScene();
+        scene.Meshes["station_w"]  = CreateBoxMesh(MeshType.FileMesh, new(-210f, -0.5f, -15f), new(-190f, 0f, 15f), 0x2000UL);
+        scene.Meshes["station_c"]  = CreateBoxMesh(MeshType.FileMesh, new(-15f,  -0.5f, -15f), new(15f,   0f, 15f), 0x2000UL);
+        scene.Meshes["station_n"]  = CreateBoxMesh(MeshType.FileMesh, new(-15f,  -0.5f, -215f), new(15f,  0f, -185f), 0x2000UL);
+        scene.Meshes["station_e"]  = CreateBoxMesh(MeshType.FileMesh, new(185f,  -0.5f, -15f), new(260f,  0f, 90f), 0x2000UL);
+
+        var options = new GroundBuildOptions
+        {
+            GenerateDropDownLinks   = false,
+            GenerateUpwardJumpLinks = false
+        };
+        var data = new GroundNavBuilder().Build("test-shortcut-heuristic", scene, options);
+
+        try
+        {
+            var links = new LogicalLinkSet
+            ([
+                // W <-> C
+                new(1, new(-195f, 0f, 0f),  new(-5f,  0f, 0f),    LogicalLinkKind.ClientPath, false, 0f, 0.5f),
+                new(2, new(-5f,   0f, 5f),  new(-195f, 0f, 5f),   LogicalLinkKind.ClientPath, false, 0f, 0.5f),
+                // C <-> N（干扰分支）
+                new(3, new(0f,    0f, -5f), new(0f,   0f, -195f), LogicalLinkKind.ClientPath, false, 0f, 0.5f),
+                new(4, new(5f,    0f, -195f), new(5f, 0f, -5f),   LogicalLinkKind.ClientPath, false, 0f, 0.5f),
+                // C <-> E（目标分支）
+                new(5, new(5f,    0f, 0f),  new(195f, 0f, 0f),    LogicalLinkKind.ClientPath, false, 0f, 0.5f),
+                new(6, new(195f,  0f, 5f),  new(5f,   0f, 5f),    LogicalLinkKind.ClientPath, false, 0f, 0.5f),
+                // E 站内部一条代价更高但非最优的短途绕行（验证直走优于飞线时不误选）
+                new(7, new(200f,  0f, 0f),  new(240f, 0f, 60f),   LogicalLinkKind.ClientPath, false, 0f, 90f)
+            ]);
+
+            var planner = new GroundPlanner();
+
+            // 1) W -> E 远端目标（需两跳 W->C->E 再步行至 (250, 0, 80)）
+            var multiHop = planner.Plan(data, links, new(new(-205f, 0.1f, 0f), new(250f, 0.1f, 80f)));
+            Assert.Equal(PathfindStatus.Complete, multiHop.Status);
+            var rideIds = multiHop.Steps
+                                  .Where(s => s.Action == NavigationActionKind.ClientPath)
+                                  .Select(s => s.MetadataID)
+                                  .ToArray();
+            Assert.Equal([1, 5], rideIds);
+
+            // 2) E 站内部步行约 72m < 90 惩罚的 ClientPath 7 -> 保持直走，证明启发式严格可采纳
+            var localWalk = planner.Plan(data, links, new(new(198f, 0.1f, 0f), new(240f, 0.1f, 60f)));
+            Assert.Equal(PathfindStatus.Complete, localWalk.Status);
+            Assert.DoesNotContain(localWalk.Steps, s => s.Action == NavigationActionKind.ClientPath);
         }
         finally
         {

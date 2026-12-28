@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using DotRecast.Core.Numerics;
 using DotRecast.Detour;
 using Navex.Core.Build.Ground.Enums;
@@ -14,7 +15,7 @@ using static DtDetour;
 
 public sealed class GroundPlanner : IGroundPlanner
 {
-    private const int MAX_SEARCH_ITERATIONS = 98304;
+    private const int MAX_SEARCH_ITERATIONS = 262144;
 
     private const int MAX_STRAIGHT_PATH_POINTS = 2048;
 
@@ -131,6 +132,12 @@ public sealed class GroundPlanner : IGroundPlanner
         Vector3     ActionEnd,
         LogicalLink Link,
         float       Cost
+    );
+
+    private readonly record struct ShortcutGoalBound
+    (
+        Vector3 Entry,
+        float   CostToGoal
     );
 
     private sealed class SearchNode
@@ -252,16 +259,16 @@ public sealed class GroundPlanner : IGroundPlanner
             );
         }
 
-        var heuristicWeight = links.HasHeuristicSensitiveLinks ?
-                                  0f :
-                                  1f;
+        var shortcutBounds = links.HasHeuristicSensitiveLinks ?
+                                 BuildShortcutGoalBounds(overlayMap, endSys) :
+                                 [];
 
         var openSet       = new PriorityQueue<long, float>();
         var nodes         = new Dictionary<long, SearchNode>(512);
         var autoJumpCache = new Dictionary<long, AutoJumpInfo>();
-        var startH        = heuristicWeight * Vector3.Distance(startSys, endSys);
-        var startNode = new SearchNode(startRef, startSys, 0, null, 0f, startH);
-        nodes[startRef] = startNode;
+        var startH        = EvaluateHeuristic(startSys, endSys, shortcutBounds);
+        var startNode     = new SearchNode(startRef, startSys, 0, null, 0f, startH);
+        nodes[startRef]   = startNode;
         openSet.Enqueue(startRef, startH);
 
         var bestNode       = startNode;
@@ -309,7 +316,7 @@ public sealed class GroundPlanner : IGroundPlanner
                     current,
                     endRef,
                     endSys,
-                    heuristicWeight,
+                    shortcutBounds,
                     request.Avoidance,
                     TraversableFilter,
                     nodes,
@@ -327,7 +334,7 @@ public sealed class GroundPlanner : IGroundPlanner
                     endRef,
                     endArea,
                     endSys,
-                    heuristicWeight,
+                    shortcutBounds,
                     request.Avoidance,
                     nodes,
                     openSet
@@ -380,7 +387,7 @@ public sealed class GroundPlanner : IGroundPlanner
         SearchNode                      current,
         long                            endRef,
         Vector3                         endPos,
-        float                           heuristicWeight,
+        ReadOnlySpan<ShortcutGoalBound> shortcutBounds,
         AvoidanceConstraint?            avoidance,
         DtQueryDefaultFilter            filter,
         Dictionary<long, SearchNode>    nodes,
@@ -457,7 +464,7 @@ public sealed class GroundPlanner : IGroundPlanner
 
             var f = isGoal ?
                         tentativeG :
-                        tentativeG + (heuristicWeight * Vector3.Distance(nextPos, endPos));
+                        tentativeG + EvaluateHeuristic(nextPos, endPos, shortcutBounds);
 
             if (existing == null)
             {
@@ -480,15 +487,15 @@ public sealed class GroundPlanner : IGroundPlanner
 
     private static void ExpandOverlayNeighbors
     (
-        SearchNode                   current,
-        List<OverlayEdge>            edges,
-        long                         endRef,
-        NavmeshArea                  endArea,
-        Vector3                      endPos,
-        float                        heuristicWeight,
-        AvoidanceConstraint?         avoidance,
-        Dictionary<long, SearchNode> nodes,
-        PriorityQueue<long, float>   openSet
+        SearchNode                      current,
+        List<OverlayEdge>               edges,
+        long                            endRef,
+        NavmeshArea                     endArea,
+        Vector3                         endPos,
+        ReadOnlySpan<ShortcutGoalBound> shortcutBounds,
+        AvoidanceConstraint?            avoidance,
+        Dictionary<long, SearchNode>    nodes,
+        PriorityQueue<long, float>      openSet
     )
     {
         foreach (var edge in edges)
@@ -511,7 +518,7 @@ public sealed class GroundPlanner : IGroundPlanner
 
             var f = isGoal ?
                         tentativeG :
-                        tentativeG + (heuristicWeight * Vector3.Distance(edge.ExitPoint, endPos));
+                        tentativeG + EvaluateHeuristic(edge.ExitPoint, endPos, shortcutBounds);
 
             if (existing == null)
             {
@@ -630,8 +637,10 @@ public sealed class GroundPlanner : IGroundPlanner
                 if (MathF.Abs(toSys.Y - toPt.Y) <= 0.35f)
                     toSys = toSys with { Y = toPt.Y };
 
-                actionStart = fromSys;
-                actionEnd   = toSys;
+                actionStart = link.Kind == LogicalLinkKind.ClientPath && Vector3.Distance(fromSys, fromPt) <= 3.5f ?
+                                  fromPt with { Y = fromSys.Y } :
+                                  fromSys;
+                actionEnd = toSys;
             }
 
             var cost = MathF.Max(0.01f, link.EstimateCost());
@@ -1402,7 +1411,7 @@ public sealed class GroundPlanner : IGroundPlanner
                 current,
                 endRef,
                 endSys,
-                1f,
+                [],
                 avoidance,
                 filter,
                 nodes,
@@ -1874,6 +1883,121 @@ public sealed class GroundPlanner : IGroundPlanner
         );
 
         return wideStatus.Succeeded() && polyRef != 0;
+    }
+
+    /// <summary>
+    ///     针对含传送/飞线等快捷逻辑边的地图，从终点反向在快捷边抽象图上求精确下界，
+    ///     构造严格可采纳且一致的 A* 启发式，避免大地图退化为盲目 Dijkstra 耗尽迭代上限。
+    /// </summary>
+    private static ShortcutGoalBound[] BuildShortcutGoalBounds
+    (
+        Dictionary<long, List<OverlayEdge>> overlayMap,
+        Vector3                             endPos
+    )
+    {
+        if (overlayMap.Count == 0)
+            return [];
+
+        var shortcuts = new List<(Vector3 Entry, Vector3 Exit, float Cost)>();
+
+        foreach (var edges in overlayMap.Values)
+        {
+            foreach (var edge in edges)
+            {
+                if (edge.Cost < Vector3.Distance(edge.EntryPoint, edge.ExitPoint) - 1e-3f)
+                    shortcuts.Add((edge.EntryPoint, edge.ExitPoint, edge.Cost));
+            }
+        }
+
+        var count = shortcuts.Count;
+
+        if (count == 0)
+            return [];
+
+        var exitToGoal  = new float[count];
+        var entryToGoal = new float[count];
+        var finalized   = new bool[count];
+
+        for (var i = 0; i < count; ++i)
+        {
+            exitToGoal[i]  = Vector3.Distance(shortcuts[i].Exit, endPos);
+            entryToGoal[i] = shortcuts[i].Cost + exitToGoal[i];
+        }
+
+        for (var step = 0; step < count; ++step)
+        {
+            var bestIdx  = -1;
+            var bestCost = float.PositiveInfinity;
+
+            for (var i = 0; i < count; ++i)
+            {
+                if (!finalized[i] && entryToGoal[i] < bestCost)
+                {
+                    bestCost = entryToGoal[i];
+                    bestIdx  = i;
+                }
+            }
+
+            if (bestIdx < 0)
+                break;
+
+            finalized[bestIdx] = true;
+            var bestEntry = shortcuts[bestIdx].Entry;
+
+            for (var j = 0; j < count; ++j)
+            {
+                if (finalized[j])
+                    continue;
+
+                var viaBest = Vector3.Distance(shortcuts[j].Exit, bestEntry) + bestCost;
+
+                if (viaBest < exitToGoal[j])
+                {
+                    exitToGoal[j]  = viaBest;
+                    entryToGoal[j] = shortcuts[j].Cost + viaBest;
+                }
+            }
+        }
+
+        var bounds = new List<ShortcutGoalBound>(count);
+
+        for (var i = 0; i < count; ++i)
+        {
+            if (entryToGoal[i] < Vector3.Distance(shortcuts[i].Entry, endPos) - 1e-3f)
+                bounds.Add(new(shortcuts[i].Entry, entryToGoal[i]));
+        }
+
+        if (bounds.Count == 0)
+            return [];
+
+        bounds.Sort(static (a, b) => a.CostToGoal.CompareTo(b.CostToGoal));
+        return [.. bounds];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float EvaluateHeuristic
+    (
+        Vector3                         position,
+        Vector3                         endPos,
+        ReadOnlySpan<ShortcutGoalBound> shortcutBounds
+    )
+    {
+        var best = Vector3.Distance(position, endPos);
+
+        for (var i = 0; i < shortcutBounds.Length; ++i)
+        {
+            var bound = shortcutBounds[i];
+
+            if (bound.CostToGoal >= best)
+                break;
+
+            var candidate = Vector3.Distance(position, bound.Entry) + bound.CostToGoal;
+
+            if (candidate < best)
+                best = candidate;
+        }
+
+        return best;
     }
 
     private static PathfindStatus ResolveStatus

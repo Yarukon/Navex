@@ -41,6 +41,13 @@ public readonly record struct LayoutMountPathMoveRule
     ushort RequiredFestivalPhase
 );
 
+public readonly record struct ActiveMountPathMove
+(
+    LayoutEventRange EventRange,
+    LayoutClientPath ClientPath,
+    Vector3          Start
+);
+
 public sealed record LayoutClientPathRuleSet
 (
     IReadOnlySet<uint>                     WhitelistedEventRangeIds,
@@ -99,6 +106,50 @@ public static class ClientPathLinkResolver
             or 57 // CriterionDungeon
             or 58; // CriterionDungeonSavage
 
+    public static List<ActiveMountPathMove> ResolveActiveMountPathMoves
+    (
+        LayoutClientPathSceneData scene,
+        LayoutClientPathRuleSet   rules
+    )
+    {
+        ArgumentNullException.ThrowIfNull(scene);
+        ArgumentNullException.ThrowIfNull(rules);
+
+        if (scene.ClientPaths.Count         == 0 ||
+            scene.EventRanges.Count         == 0 ||
+            rules.MountPathMoveRules.Count  == 0)
+            return [];
+
+        var eventRangeById = BuildEventRangeLookup(scene.EventRanges);
+        var clientPathById = BuildClientPathLookup(scene.ClientPaths);
+        var active         = new List<ActiveMountPathMove>();
+
+        foreach (var rule in rules.MountPathMoveRules)
+        {
+            if (rule.EventRangeId == 0 ||
+                rule.ClientPathId == 0)
+                continue;
+
+            if (!clientPathById.TryGetValue(rule.ClientPathId, out var path) ||
+                !eventRangeById.TryGetValue(rule.EventRangeId, out var range))
+                continue;
+
+            if (rule.RequiredFestivalId != 0 &&
+                !IsFestivalPhaseReached(scene, rule.RequiredFestivalId, rule.RequiredFestivalPhase))
+                continue;
+
+            if (path.ControlPoints is not { Length: >= 2 } points)
+                continue;
+
+            if (Vector3.Distance(points[0], points[^1]) < MIN_PATH_DISPLACEMENT)
+                continue;
+
+            active.Add(new(range, path, ResolveStartPoint(range, points[0])));
+        }
+
+        return active;
+    }
+
     public static List<LogicalLink> Resolve
     (
         LayoutClientPathSceneData   scene,
@@ -116,20 +167,8 @@ public static class ClientPathLinkResolver
         var existing = existingLinks ?? [];
         var resolved = new List<LogicalLink>();
 
-        var eventRangeById = new Dictionary<uint, LayoutEventRange>(scene.EventRanges.Count);
-        foreach (var range in scene.EventRanges)
-        {
-            if (range.InstanceId != 0)
-                eventRangeById.TryAdd(range.InstanceId, range);
-        }
-
-        var clientPathById = new Dictionary<uint, LayoutClientPath>(scene.ClientPaths.Count);
-        foreach (var path in scene.ClientPaths)
-        {
-            if (path.InstanceId != 0)
-                clientPathById.TryAdd(path.InstanceId, path);
-        }
-
+        var eventRangeById      = BuildEventRangeLookup(scene.EventRanges);
+        var clientPathById      = BuildClientPathLookup(scene.ClientPaths);
         var consumedClientPaths = new HashSet<uint>();
 
         // 第一阶段：显式 EventMountGimmickPathMove 绑定（宇宙探索飞线等，支持节日发展阶段门控）
@@ -473,5 +512,35 @@ public static class ClientPathLinkResolver
         var dz = a.Z - b.Z;
         return (dx * dx) + (dz * dz) <= maxXz * maxXz &&
                MathF.Abs(a.Y - b.Y)  <= maxY;
+    }
+
+    private static Dictionary<uint, LayoutEventRange> BuildEventRangeLookup
+    (
+        IReadOnlyList<LayoutEventRange> eventRanges
+    )
+    {
+        var lookup = new Dictionary<uint, LayoutEventRange>(eventRanges.Count);
+        foreach (var range in eventRanges)
+        {
+            if (range.InstanceId != 0)
+                lookup.TryAdd(range.InstanceId, range);
+        }
+
+        return lookup;
+    }
+
+    private static Dictionary<uint, LayoutClientPath> BuildClientPathLookup
+    (
+        IReadOnlyList<LayoutClientPath> clientPaths
+    )
+    {
+        var lookup = new Dictionary<uint, LayoutClientPath>(clientPaths.Count);
+        foreach (var path in clientPaths)
+        {
+            if (path.InstanceId != 0)
+                lookup.TryAdd(path.InstanceId, path);
+        }
+
+        return lookup;
     }
 }

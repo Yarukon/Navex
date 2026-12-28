@@ -1308,4 +1308,146 @@ public sealed class GeometryTests
             )
         );
     }
+
+    [Fact]
+    public void TransferStepWaitsForUnlockAcceptsExitOvershootAndNeverDrivesBackToEntry()
+    {
+        var cosmoliner = new NavigationStep
+        (
+            NavigationActionKind.ClientPath,
+            new(4.5f, 3.5f, -64.06f),
+            new(4.5f, 40.7f, -377.25f),
+            0f
+        );
+        var nextWalkEnd = new Vector3(4.5f, 40.7f, -395.0f);
+
+        // 1) 飞线仍在锁定动画中时，即使刚好经过终点也不提前结束步骤
+        Assert.False
+        (
+            WaypointProgressionMath.IsTransferStepReached
+            (
+                cosmoliner,
+                new(4.5f, 40.7f, -377.3f),
+                new(4.5f, 40.7f, -375.5f),
+                0.25f,
+                isFinalStep: false,
+                isInputLocked: true,
+                transferEngaged: true,
+                nextWalkEnd
+            )
+        );
+
+        // 2) 解锁后落在出口外 2.2m（超出旧版 1.0m 阈值）-> 中间步骤直接判定到达
+        Assert.True
+        (
+            WaypointProgressionMath.IsTransferStepReached
+            (
+                cosmoliner,
+                new(4.5f, 40.7f, -379.45f),
+                new(4.5f, 40.7f, -379.30f),
+                0.25f,
+                isFinalStep: false,
+                isInputLocked: false,
+                transferEngaged: true,
+                nextWalkEnd
+            )
+        );
+
+        // 3) 解锁后落在出口沿前进方向 4.8m 处 -> 越过出口判定依然放行
+        Assert.True
+        (
+            WaypointProgressionMath.IsTransferStepReached
+            (
+                cosmoliner,
+                new(4.8f, 40.7f, -382.05f),
+                new(4.8f, 40.7f, -381.90f),
+                0.25f,
+                isFinalStep: false,
+                isInputLocked: false,
+                transferEngaged: true,
+                nextWalkEnd
+            )
+        );
+
+        // 4) 若解锁后偏离出口侧面 5m（未满足到达），驱动决策必须为出口重算，绝不能往入口走
+        Assert.Equal
+        (
+            TransferDriveAction.RepathFromExit,
+            WaypointProgressionMath.ResolveTransferDriveAction(cosmoliner, new(9.5f, 40.7f, -377.25f), isFinalStep: false)
+        );
+
+        // 5) 若飞线是最后一步且解锁后距出口 2.0m，驱动决策应直接走向出口而非入口
+        Assert.Equal
+        (
+            TransferDriveAction.MoveToExit,
+            WaypointProgressionMath.ResolveTransferDriveAction(cosmoliner, new(4.5f, 40.7f, -379.25f), isFinalStep: true)
+        );
+
+        // 6) 在入口侧距离入口 > 0.35m 时正常走向入口中心
+        Assert.Equal
+        (
+            TransferDriveAction.MoveToEntry,
+            WaypointProgressionMath.ResolveTransferDriveAction(cosmoliner, new(4.5f, 3.5f, -62.25f), isFinalStep: false)
+        );
+    }
+
+    [Fact]
+    public void UpcomingTransferLookaheadRecoversFromEarlyTriggerDuringApproachWalk()
+    {
+        NavigationStep[] steps =
+        [
+            new(NavigationActionKind.Walk,       new(4.5f, 3.5f, -50.0f),   new(4.5f, 3.5f, -62.25f),  0f),
+            new(NavigationActionKind.ClientPath, new(4.5f, 3.5f, -64.06f),  new(4.5f, 40.7f, -377.25f), 0f),
+            new(NavigationActionKind.Walk,       new(4.5f, 40.7f, -377.25f), new(4.5f, 40.7f, -395.0f), 0.25f)
+        ];
+
+        // 1) 在前置 Walk 尚未到 0.25m 容差时就提前触发了飞线锁定 -> 立即切入 ClientPath 步骤
+        Assert.True
+        (
+            WaypointProgressionMath.TryResolveUpcomingTransferAdvanceIndex
+            (
+                steps,
+                0,
+                new(4.5f, 3.5f, -62.8f),
+                new(4.5f, 3.5f, -62.5f),
+                isInputLocked: true,
+                out var lockedIdx,
+                out var enteredLock
+            )
+        );
+        Assert.Equal(1, lockedIdx);
+        Assert.True(enteredLock);
+
+        // 2) 若整段瞬移/飞线期间停留在前置 Walk 上且已落地出口 -> 直接跳过 Walk 和 ClientPath 进入后续 Walk
+        Assert.True
+        (
+            WaypointProgressionMath.TryResolveUpcomingTransferAdvanceIndex
+            (
+                steps,
+                0,
+                new(4.5f, 40.7f, -379.0f),
+                new(4.5f, 40.7f, -378.8f),
+                isInputLocked: false,
+                out var arrivedIdx,
+                out var arrivedLock
+            )
+        );
+        Assert.Equal(2, arrivedIdx);
+        Assert.False(arrivedLock);
+
+        // 3) 正常走在入口前远处时绝不误触发提前推进
+        Assert.False
+        (
+            WaypointProgressionMath.TryResolveUpcomingTransferAdvanceIndex
+            (
+                steps,
+                0,
+                new(4.5f, 3.5f, -55.0f),
+                new(4.5f, 3.5f, -54.5f),
+                isInputLocked: false,
+                out _,
+                out _
+            )
+        );
+    }
 }

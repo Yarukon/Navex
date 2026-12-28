@@ -169,6 +169,10 @@ public sealed class NavigationMoveExecutor
 
     private int dropPassedStepIndex = -1;
 
+    private int transferStepIndex = -1;
+
+    private bool transferEngaged;
+
     private long nextJumpAllowedTimestamp;
 
     private long nextTakeoffAllowedTimestamp;
@@ -702,6 +706,15 @@ public sealed class NavigationMoveExecutor
         if (isPaused ||
             IsExecutionGated())
         {
+            if (!isPaused                                &&
+                activePath      != null                  &&
+                activeStepIndex < activePath.Steps.Count &&
+                activePath.Steps[activeStepIndex].Action is NavigationActionKind.Teleport or NavigationActionKind.ClientPath)
+            {
+                transferStepIndex = activeStepIndex;
+                transferEngaged   = true;
+            }
+
             ResetHooks();
             ResetStuckClock(currentPos);
             previousPosition = currentPos;
@@ -710,6 +723,20 @@ public sealed class NavigationMoveExecutor
 
         var prevPos = previousPosition ?? currentPos;
         previousPosition = currentPos;
+
+        if (activePath      != null                  &&
+            activeStepIndex < activePath.Steps.Count &&
+            activePath.Steps[activeStepIndex].Action is NavigationActionKind.Teleport or NavigationActionKind.ClientPath)
+        {
+            if (transferStepIndex != activeStepIndex)
+            {
+                transferStepIndex = activeStepIndex;
+                transferEngaged   = false;
+            }
+
+            if (IsTransferInputLocked())
+                transferEngaged = true;
+        }
 
         AdvanceCompletedSteps(currentPos, prevPos);
 
@@ -749,7 +776,7 @@ public sealed class NavigationMoveExecutor
         var pauseStuckTimer = DriveStep(step, currentPos, prevPos);
 
         if (pauseStuckTimer ||
-            !movement.NativeInputAllowed)
+            IsTransferInputLocked())
         {
             ResetStuckClock(currentPos);
             return;
@@ -819,6 +846,8 @@ public sealed class NavigationMoveExecutor
         currentPlanID        = 0UL;
         activePath           = null;
         activeStepIndex      = 0;
+        transferStepIndex    = -1;
+        transferEngaged      = false;
         isPaused             = false;
         previousPosition     = null;
         takeoffGroundY       = null;
@@ -954,6 +983,8 @@ public sealed class NavigationMoveExecutor
         activeStepIndex       = 0;
         landingDepthStepIndex = -1;
         dropPassedStepIndex   = -1;
+        transferStepIndex     = -1;
+        transferEngaged       = false;
         previousPosition      = startPos;
         takeoffGroundY        = null;
         recoveryClimbTargetY  = null;
@@ -975,7 +1006,7 @@ public sealed class NavigationMoveExecutor
         var previousStepIndex = activeStepIndex;
         var completedAnyJump  = false;
 
-        while (TryAdvanceOneStep(activeStepIndex, currentPos, prevPos, out var nextIndex))
+        while (TryAdvanceOneStep(activeStepIndex, currentPos, prevPos, out var nextIndex, out var enteredTransferLock))
         {
             var completedJump = activePath != null &&
                                 activeStepIndex < activePath.Steps.Count &&
@@ -984,7 +1015,11 @@ public sealed class NavigationMoveExecutor
             if (completedJump)
                 completedAnyJump = true;
 
-            activeStepIndex = nextIndex;
+            activeStepIndex   = nextIndex;
+            transferStepIndex = enteredTransferLock ?
+                                    nextIndex :
+                                    -1;
+            transferEngaged = enteredTransferLock;
 
             if (completedJump)
             {
@@ -1036,17 +1071,34 @@ public sealed class NavigationMoveExecutor
 
     private bool TryAdvanceOneStep
     (
-        int     stepIndex,
-        Vector3 currentPos,
-        Vector3 prevPos,
-        out int nextStepIndex
+        int      stepIndex,
+        Vector3  currentPos,
+        Vector3  prevPos,
+        out int  nextStepIndex,
+        out bool enteredTransferLock
     )
     {
-        nextStepIndex = stepIndex;
+        nextStepIndex       = stepIndex;
+        enteredTransferLock = false;
 
         if (activePath == null ||
             stepIndex  >= activePath.Steps.Count)
             return false;
+
+        if (WaypointProgressionMath.TryResolveUpcomingTransferAdvanceIndex
+            (
+                activePath.Steps,
+                stepIndex,
+                currentPos,
+                prevPos,
+                IsTransferInputLocked(),
+                out var transferNextIndex,
+                out enteredTransferLock
+            ))
+        {
+            nextStepIndex = transferNextIndex;
+            return true;
+        }
 
         var step        = activePath.Steps[stepIndex];
         var isFinalStep = stepIndex == activePath.Steps.Count - 1;
@@ -1123,7 +1175,7 @@ public sealed class NavigationMoveExecutor
     {
         var stepIdx = activeStepIndex;
 
-        while (TryAdvanceOneStep(stepIdx, currentPos, prevPos, out var nextIndex))
+        while (TryAdvanceOneStep(stepIdx, currentPos, prevPos, out var nextIndex, out _))
             stepIdx = nextIndex;
 
         return stepIdx;
@@ -1183,8 +1235,8 @@ public sealed class NavigationMoveExecutor
             NavigationActionKind.EnterDive  => IsDiving,
             NavigationActionKind.ExitDive   => !IsDiving,
             NavigationActionKind.Jump       => IsJumpStepReached(step, currentPos, prevPos, tolerance, isFinalStep, nextStepEnd),
-            NavigationActionKind.Teleport   => IsTransferStepReached(step, currentPos, tolerance),
-            NavigationActionKind.ClientPath => IsTransferStepReached(step, currentPos, tolerance),
+            NavigationActionKind.Teleport   => IsTransferStepReached(step, stepIndex, currentPos, prevPos, tolerance, isFinalStep, nextStepEnd),
+            NavigationActionKind.ClientPath => IsTransferStepReached(step, stepIndex, currentPos, prevPos, tolerance, isFinalStep, nextStepEnd),
             _                               => !(isFinalStep && IsFlying && !IsWaterSurfacePoint(step.End)) &&
                                                IsGroundStepReached(step, stepIndex, currentPos, prevPos, tolerance, isFinalStep)
         };
@@ -1326,20 +1378,31 @@ public sealed class NavigationMoveExecutor
         return IsHorizontalReached(currentPos, prevPos, step.End, landTol, 1.5f);
     }
 
-    private static bool IsTransferStepReached
+    private bool IsTransferInputLocked() =>
+        !gameControl.CanPlayerMove() ||
+        (movement.Enabled && !movement.NativeInputAllowed);
+
+    private bool IsTransferStepReached
     (
         NavigationStep step,
+        int            stepIndex,
         Vector3        currentPos,
-        float          tolerance
-    )
-    {
-        var dx = step.End.X - currentPos.X;
-        var dz = step.End.Z - currentPos.Z;
-        var dy = MathF.Abs(step.End.Y - currentPos.Y);
-        var r  = MathF.Max(1.0f, tolerance);
-        return (dx * dx) + (dz * dz) <= r * r &&
-               dy                    <= 2.0f;
-    }
+        Vector3        prevPos,
+        float          tolerance,
+        bool           isFinalStep,
+        Vector3?       nextStepEnd
+    ) =>
+        WaypointProgressionMath.IsTransferStepReached
+        (
+            step,
+            currentPos,
+            prevPos,
+            tolerance,
+            isFinalStep,
+            IsTransferInputLocked(),
+            stepIndex == transferStepIndex && transferEngaged,
+            nextStepEnd
+        );
 
     private bool IsJumpStepReached
     (
@@ -1504,7 +1567,7 @@ public sealed class NavigationMoveExecutor
             NavigationActionKind.EnterDive                                                                                    => DriveEnterDive(step, currentPos),
             NavigationActionKind.ExitDive                                           => DriveExitDive(step, currentPos),
             NavigationActionKind.Jump                                               => DriveJumpStep(step, currentPos, prevPos),
-            NavigationActionKind.Teleport or NavigationActionKind.ClientPath        => DriveTransferStep(step, currentPos),
+            NavigationActionKind.Teleport or NavigationActionKind.ClientPath        => DriveTransferStep(step, currentPos, prevPos),
             _                                                                       => DriveMovementStep(step, currentPos)
         };
     }
@@ -3764,19 +3827,52 @@ public sealed class NavigationMoveExecutor
     private bool DriveTransferStep
     (
         NavigationStep step,
-        Vector3        currentPos
+        Vector3        currentPos,
+        Vector3        prevPos
     )
     {
-        if (!movement.NativeInputAllowed)
+        if (!gameControl.CanPlayerMove())
         {
+            transferStepIndex = activeStepIndex;
+            transferEngaged   = true;
             ResetHooks();
             gameControl.ResetAFKTime();
             return true;
         }
 
-        var dxStart = step.Start.X - currentPos.X;
-        var dzStart = step.Start.Z - currentPos.Z;
-        var target = (dxStart * dxStart) + (dzStart * dzStart) > 0.75f * 0.75f ?
+        // 若 CanPlayerMove 为 true 但步行输入钩子仍报告锁定，则保持钩子开启以持续观测解锁帧，仅停止输出位移避免来回开关钩子
+        if (movement.Enabled &&
+            !movement.NativeInputAllowed)
+        {
+            transferStepIndex          = activeStepIndex;
+            transferEngaged            = true;
+            gameControl.ClearWalkSnapAngle();
+            movement.EnableFacingAlign = false;
+            movement.ForceWalk         = false;
+            movement.DesiredPosition   = currentPos;
+            gameControl.ResetAFKTime();
+            return true;
+        }
+
+        var isFinalStep = activePath != null && activeStepIndex >= activePath.Steps.Count - 1;
+        var action      = WaypointProgressionMath.ResolveTransferDriveAction(step, currentPos, isFinalStep);
+
+        if (action == TransferDriveAction.RepathFromExit)
+        {
+            // 若角色仍在高速滑行（例如飞线末尾未完全停稳），先等待一帧再重算，避免空中重算
+            if (Vector3.DistanceSquared(currentPos, prevPos) > 0.45f * 0.45f)
+            {
+                ResetHooks();
+                gameControl.ResetAFKTime();
+                return true;
+            }
+
+            ResetHooks();
+            TriggerRepath(currentPos, "位移结束后落点偏离预期出口，立即重算", false);
+            return true;
+        }
+
+        var target = action == TransferDriveAction.MoveToEntry ?
                          step.Start :
                          step.End;
 
@@ -3987,7 +4083,11 @@ public sealed class NavigationMoveExecutor
             pendingPlanTask != null)
             return;
 
-        var stepDistSq = Vector3.DistanceSquared(currentPos, step.End);
+        var progressTarget = step.Action is NavigationActionKind.Teleport or NavigationActionKind.ClientPath &&
+                             Vector3.DistanceSquared(currentPos, step.End) >= Vector3.DistanceSquared(currentPos, step.Start) ?
+                                 step.Start :
+                                 step.End;
+        var stepDistSq = Vector3.DistanceSquared(currentPos, progressTarget);
         var improvedGoal = bestStepDistanceSq is not { } bestDistSq ||
                            MathF.Sqrt(bestDistSq) - MathF.Sqrt(stepDistSq) >= STUCK_MIN_PROGRESS;
 

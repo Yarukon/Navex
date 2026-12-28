@@ -196,6 +196,14 @@ public class ClientPathLinkResolverTests
             FestivalLayers = [((uint)19 << 16) | 158]
         };
         Assert.Equal(2, ClientPathLinkResolver.Resolve(layerFallbackScene, rules).Count);
+
+        // ResolveActiveMountPathMoves 与 Resolve 共享相同的阶段门控与起跳点计算
+        var activePhase10 = ClientPathLinkResolver.ResolveActiveMountPathMoves(baseScene, rules);
+        var onlyMove      = Assert.Single(activePhase10);
+        Assert.Equal(11410288u, onlyMove.EventRange.InstanceId);
+        Assert.Equal(10967741u, onlyMove.ClientPath.InstanceId);
+        Assert.Equal(onlyOpen.Start, onlyMove.Start);
+        Assert.Equal(2, ClientPathLinkResolver.ResolveActiveMountPathMoves(phase19Scene, rules).Count);
     }
 
     [Fact]
