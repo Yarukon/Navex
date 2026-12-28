@@ -4437,6 +4437,72 @@ public sealed class NavigationEngineTests
         Assert.False(CollisionMaterial.ShouldIncludeCollisionBox(condBody, true, true,  1UL, true,  false, isDynamicEncounterArena: true));
     }
 
+    [Fact]
+    public void GroundNavBuilderGeneratesDropDownAcrossSteepUnwalkableBevel()
+    {
+        const ulong mat = 0x7006UL;
+        var scene = new BuildScene();
+
+        // Reproduces The Underkeep (x6d7) Boss 1 exit ledge:
+        // upper flat arena (Y=0, Z: 4..16), a 59° unwalkable bevel (Y: 0 -> -1.40 over dZ=0.84m, steeper than 55.1°
+        // but dropping < MAX_CLIMB_HEIGHT per 0.25m voxel), and a lower walkable deck (Y=-1.40, Z: 16.84..28).
+        scene.Meshes.Add("upper-arena", CreateBoxMesh(MeshType.FileMesh, new(8f, -2f, 4f), new(20f, 0f, 16f), mat));
+        scene.Meshes.Add("steep-bevel", CreateSlopedBoxZMesh(MeshType.FileMesh, 11f, 17f, 16f, 16.84f, 0f, -1.40f, 1.0f, mat));
+        scene.Meshes.Add("lower-deck",  CreateBoxMesh(MeshType.FileMesh, new(8f, -2.5f, 16.84f), new(20f, -1.40f, 28f), mat));
+
+        // Guard curb (0.40m tall) blocking the outer side sections (X: 8..11 and X: 17..20) along Z=16 must still block drops.
+        scene.Meshes.Add("curb-west", CreateBoxMesh(MeshType.FileMesh, new(8f,  0f, 15.85f), new(11f, 0.40f, 16.15f), 0x2000UL));
+        scene.Meshes.Add("curb-east", CreateBoxMesh(MeshType.FileMesh, new(17f, 0f, 15.85f), new(20f, 0.40f, 16.15f), 0x2000UL));
+
+        var data = new GroundNavBuilder().Build("test-drop-across-steep-bevel", scene, new());
+
+        try
+        {
+            Assert.True(data.GeneratedDropDownLinkCount > 0, "Expected drop-down links across 59° unwalkable bevel");
+
+            var foundChuteDrop = false;
+
+            for (var t = 0; t < data.Mesh.GetMaxTiles(); ++t)
+            {
+                var tile = data.Mesh.GetTile(t);
+
+                if (tile?.data?.polys == null)
+                    continue;
+
+                for (var p = 0; p < tile.data.header.polyCount; ++p)
+                {
+                    var poly = tile.data.polys[p];
+
+                    if (poly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION ||
+                        (NavmeshArea)poly.GetArea() != NavmeshArea.GeneratedDropDown     ||
+                        poly.vertCount < 2)
+                        continue;
+
+                    var startX = tile.data.verts[(poly.verts[0] * 3) + 0];
+                    var startZ = tile.data.verts[(poly.verts[0] * 3) + 2];
+                    var endZ   = tile.data.verts[(poly.verts[1] * 3) + 2];
+
+                    if (startZ is >= 14.5f and <= 16.5f && endZ > 16.5f)
+                    {
+                        Assert.InRange(startX, 10.75f, 17.25f);
+                        foundChuteDrop = true;
+                    }
+                }
+            }
+
+            Assert.True(foundChuteDrop, "Expected at least one drop-down link through the open 59° bevel chute");
+
+            var path = new GroundPlanner().Plan(data, LogicalLinkSet.Empty, new(new(14f, 0.2f, 10f), new(14f, -1.2f, 24f)));
+            Assert.Equal(PathfindStatus.Complete, path.Status);
+            Assert.Contains(path.Steps, s => s.Action == NavigationActionKind.Drop);
+            AssertStepChainContinuous(path.Steps);
+        }
+        finally
+        {
+            data.Release();
+        }
+    }
+
     private static Mesh CreateInwardBoxMesh
     (
         MeshType meshType,

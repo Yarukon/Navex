@@ -45,6 +45,12 @@ internal static class DropDownLinkGenerator
 
     private const float MAX_UNWALKABLE_LIP_STEP_UP = 0.10f;
 
+    // Unwalkable spans (RC_NULL_AREA) may only represent a level eroded rim / beveled top edge,
+    // never a >55.1° steep downward slope that would drag lipY down into a lower walkable surface.
+    private const float MAX_UNWALKABLE_LIP_STEP_DOWN = 0.15f;
+
+    private const float MAX_UNWALKABLE_LIP_TOTAL_DROP = 0.25f;
+
     private const float MIN_EDGE_LENGTH = 0.80f;
 
     // Detailed borders split into short edges; those only fill gaps the longer edges leave.
@@ -79,7 +85,9 @@ internal static class DropDownLinkGenerator
         var groundToleranceVoxels        = (int)MathF.Ceiling(GROUND_TOLERANCE                     / ch);
         var maxLipStepUpVoxels           = Math.Max(1, (int)MathF.Floor(MAX_LIP_STEP_UP            / ch));
         var maxLipTotalRiseVoxels        = Math.Max(maxLipStepUpVoxels, (int)MathF.Floor(MAX_LIP_TOTAL_RISE / ch));
-        var maxUnwalkableLipStepUpVoxels = Math.Max(1, (int)MathF.Floor(MAX_UNWALKABLE_LIP_STEP_UP / ch));
+        var maxUnwalkableLipStepUpVoxels    = Math.Max(1, (int)MathF.Floor(MAX_UNWALKABLE_LIP_STEP_UP    / ch));
+        var maxUnwalkableLipStepDownVoxels  = Math.Max(1, (int)MathF.Floor(MAX_UNWALKABLE_LIP_STEP_DOWN  / ch));
+        var maxUnwalkableLipTotalDropVoxels = Math.Max(maxUnwalkableLipStepDownVoxels, (int)MathF.Floor(MAX_UNWALKABLE_LIP_TOTAL_DROP / ch));
         var bodyRadiusVoxels             = Math.Max(1, (int)MathF.Floor(WorldCharacterPhysics.COLLISION_SPHERE_RADIUS / cs));
         var maxLipSteps                  = Math.Clamp((int)MathF.Ceiling(MAX_LIP_WALKOUT_DIST / cs), 1, 6);
         var maxFallTime                  = MathF.Sqrt((2f * DROP_DOWN_MAX_HEIGHT) / WorldCharacterPhysics.GRAVITY);
@@ -222,6 +230,8 @@ internal static class DropDownLinkGenerator
                             maxLipStepUpVoxels,
                             maxLipTotalRiseVoxels,
                             maxUnwalkableLipStepUpVoxels,
+                            maxUnwalkableLipStepDownVoxels,
+                            maxUnwalkableLipTotalDropVoxels,
                             clearanceVoxels,
                             out var lipStep,
                             out var lipY,
@@ -457,6 +467,8 @@ internal static class DropDownLinkGenerator
         int                  maxLipStepUpVoxels,
         int                  maxLipTotalRiseVoxels,
         int                  maxUnwalkableLipStepUpVoxels,
+        int                  maxUnwalkableLipStepDownVoxels,
+        int                  maxUnwalkableLipTotalDropVoxels,
         int                  clearanceVoxels,
         out int              lipStep,
         out int              lipY,
@@ -467,7 +479,8 @@ internal static class DropDownLinkGenerator
         lipY         = startY;
         dropEdgeStep = -1;
 
-        var cs = chf.cs;
+        var cs               = chf.cs;
+        var lastWalkableLipY = startY;
 
         for (var step = 1; step <= maxLipSteps; ++step)
         {
@@ -486,9 +499,13 @@ internal static class DropDownLinkGenerator
             var maxFloorY           = Math.Min(lipY + maxLipStepUpVoxels, startY + maxLipTotalRiseVoxels);
             var maxUnwalkableFloorY = Math.Min(lipY + maxUnwalkableLipStepUpVoxels, maxFloorY);
 
-            if (TryFindTraversableFloor(shf, cx, cz, lipY, maxFloorY, maxUnwalkableFloorY, clearanceVoxels, out var nextFloor))
+            if (TryFindTraversableFloor(shf, cx, cz, lipY, maxFloorY, maxUnwalkableFloorY, clearanceVoxels, out var nextFloor, out var nextIsWalkable))
             {
-                if (nextFloor >= lipY - walkableClimbVoxels)
+                var minLipFloorY = nextIsWalkable ?
+                                       lipY - walkableClimbVoxels :
+                                       Math.Max(lipY - maxUnwalkableLipStepDownVoxels, lastWalkableLipY - maxUnwalkableLipTotalDropVoxels);
+
+                if (nextFloor >= minLipFloorY)
                 {
                     if (HasWalkableCompactSpanNear(chf, cx, cz, nextFloor, walkableClimbVoxels))
                         return false;
@@ -498,6 +515,10 @@ internal static class DropDownLinkGenerator
 
                     lipY    = nextFloor;
                     lipStep = step;
+
+                    if (nextIsWalkable)
+                        lastWalkableLipY = nextFloor;
+
                     continue;
                 }
             }
@@ -524,10 +545,12 @@ internal static class DropDownLinkGenerator
         int           maxFloorY,
         int           maxUnwalkableFloorY,
         int           clearanceVoxels,
-        out int       floorY
+        out int       floorY,
+        out bool      isWalkable
     )
     {
-        floorY = 0;
+        floorY     = 0;
+        isWalkable = false;
         var found   = false;
         var spanIdx = shf.spans[cx + (cz * shf.width)];
         var pool    = shf.spanPool;
@@ -552,8 +575,9 @@ internal static class DropDownLinkGenerator
 
             if (ceiling - Math.Max(currentY, span.smax) >= clearanceVoxels)
             {
-                floorY = span.smax;
-                found  = true;
+                floorY     = span.smax;
+                isWalkable = span.area != RcRecast.RC_NULL_AREA;
+                found      = true;
             }
 
             spanIdx = span.next;

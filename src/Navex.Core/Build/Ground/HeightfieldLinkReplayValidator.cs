@@ -22,6 +22,12 @@ internal static class HeightfieldLinkReplayValidator
 
     private const float JUMP_LANDING_MAX_DY = 0.45f;
 
+    private const float MAX_UNWALKABLE_SUPPORT_STEP_UP = 0.10f;
+
+    private const float MAX_UNWALKABLE_SUPPORT_STEP_DOWN = 0.15f;
+
+    private const float MAX_UNWALKABLE_SUPPORT_TOTAL_DROP = 0.25f;
+
     private const float SPHERE_BOTTOM_OFFSET_Y = WorldCharacterPhysics.COLLISION_SPHERE_CENTER_Y - WorldCharacterPhysics.COLLISION_SPHERE_RADIUS;
 
     private static readonly float[] DropFrameRates = [30f, 60f, 90f];
@@ -270,15 +276,19 @@ internal static class HeightfieldLinkReplayValidator
         var bminZ  = chf.bmin.Z;
         var width  = chf.width;
         var height = chf.height;
-        var moveDt = MathF.Min(dt, WorldCharacterPhysics.MAX_HORIZONTAL_MOVE_STEP_SECONDS);
+        var moveDt                       = MathF.Min(dt, WorldCharacterPhysics.MAX_HORIZONTAL_MOVE_STEP_SECONDS);
+        var maxUnwalkableStepUpVoxels    = Math.Max(1, (int)MathF.Floor(MAX_UNWALKABLE_SUPPORT_STEP_UP    / ch));
+        var maxUnwalkableStepDownVoxels  = Math.Max(1, (int)MathF.Floor(MAX_UNWALKABLE_SUPPORT_STEP_DOWN  / ch));
+        var maxUnwalkableTotalDropVoxels = Math.Max(maxUnwalkableStepDownVoxels, (int)MathF.Floor(MAX_UNWALKABLE_SUPPORT_TOTAL_DROP / ch));
 
-        var x        = startX;
-        var z        = startZ;
-        var y        = startY;
-        var airborne = false;
-        var airSpeed = groundSpeed * WALK_OFF_SPEED_SCALE;
-        var airTime  = 0f;
-        var dropY0   = startY;
+        var x                  = startX;
+        var z                  = startZ;
+        var y                  = startY;
+        var lastWalkableVoxelY = (int)MathF.Round((startY - bminY) * invCh);
+        var airborne           = false;
+        var airSpeed           = groundSpeed * WALK_OFF_SPEED_SCALE;
+        var airTime            = 0f;
+        var dropY0             = startY;
 
         const int MAX_TICKS = 240;
 
@@ -304,7 +314,21 @@ internal static class HeightfieldLinkReplayValidator
             {
                 var curVoxelY = (int)MathF.Round((y - bminY) * invCh);
 
-                if (TryFindSolidSupportNear(shf, cx, cz, curVoxelY, walkableClimbVoxels, clearanceVoxels, out var floorVoxelY))
+                if (TryFindSolidSupportNear
+                    (
+                        shf,
+                        cx,
+                        cz,
+                        curVoxelY,
+                        lastWalkableVoxelY,
+                        walkableClimbVoxels,
+                        maxUnwalkableStepUpVoxels,
+                        maxUnwalkableStepDownVoxels,
+                        maxUnwalkableTotalDropVoxels,
+                        clearanceVoxels,
+                        out var floorVoxelY,
+                        out var floorIsWalkable
+                    ))
                 {
                     var floorY = bminY + (floorVoxelY * ch);
 
@@ -315,6 +339,10 @@ internal static class HeightfieldLinkReplayValidator
                     x = nextX;
                     z = nextZ;
                     y = floorY;
+
+                    if (floorIsWalkable)
+                        lastWalkableVoxelY = floorVoxelY;
+
                     continue;
                 }
 
@@ -507,12 +535,18 @@ internal static class HeightfieldLinkReplayValidator
         int           cx,
         int           cz,
         int           curVoxelY,
+        int           lastWalkableVoxelY,
         int           walkableClimbVoxels,
+        int           maxUnwalkableStepUpVoxels,
+        int           maxUnwalkableStepDownVoxels,
+        int           maxUnwalkableTotalDropVoxels,
         int           clearanceVoxels,
-        out int       floorVoxelY
+        out int       floorVoxelY,
+        out bool      floorIsWalkable
     )
     {
-        floorVoxelY = 0;
+        floorVoxelY     = 0;
+        floorIsWalkable = false;
         var bestDelta = int.MaxValue;
         var found     = false;
         var spanIdx   = shf.spans[cx + (cz * shf.width)];
@@ -525,7 +559,16 @@ internal static class HeightfieldLinkReplayValidator
             if (span.smax > curVoxelY + walkableClimbVoxels)
                 break;
 
-            if (span.smax >= curVoxelY - walkableClimbVoxels)
+            var isWalkable = span.area != RcRecast.RC_NULL_AREA;
+            var minSpanY = isWalkable ?
+                               curVoxelY - walkableClimbVoxels :
+                               Math.Max(curVoxelY - maxUnwalkableStepDownVoxels, lastWalkableVoxelY - maxUnwalkableTotalDropVoxels);
+            var maxSpanY = isWalkable ?
+                               curVoxelY + walkableClimbVoxels :
+                               curVoxelY + maxUnwalkableStepUpVoxels;
+
+            if (span.smax >= minSpanY &&
+                span.smax <= maxSpanY)
             {
                 var ceiling = span.next != 0 ?
                                   pool.Span(span.next).smin :
@@ -537,9 +580,10 @@ internal static class HeightfieldLinkReplayValidator
 
                     if (delta < bestDelta)
                     {
-                        bestDelta   = delta;
-                        floorVoxelY = span.smax;
-                        found       = true;
+                        bestDelta       = delta;
+                        floorVoxelY     = span.smax;
+                        floorIsWalkable = isWalkable;
+                        found           = true;
                     }
                 }
             }
