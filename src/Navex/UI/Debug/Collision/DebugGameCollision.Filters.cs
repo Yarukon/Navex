@@ -14,10 +14,21 @@ public unsafe partial class DebugGameCollision
         _availableLayers.Reset();
         _availableMaterials.Reset();
 
-        foreach (var s in Framework.Instance()->BGCollisionModule->SceneManager->Scenes)
+        var framework = Framework.Instance();
+        var module    = framework != null ? framework->BGCollisionModule : null;
+
+        if (module == null || module->SceneManager == null)
+            return;
+
+        foreach (var s in module->SceneManager->Scenes)
         {
+            if (s == null || s->Scene == null)
+                continue;
+
             foreach (var coll in s->Scene->Colliders)
             {
+                if (coll == null)
+                    continue;
                 _availableLayers    |= new BitMask(coll->LayerMask);
                 _availableMaterials |= new BitMask(coll->ObjectMaterialValue);
 

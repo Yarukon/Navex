@@ -77,6 +77,9 @@ public unsafe partial class DebugGameCollision
     private Hook<RaycastDelegate>? _raycastHook;
 
     private RaycastHit? _savedHit;
+    private nint        _savedHitScene;
+    private nint        _savedHitLayout;
+    private ulong       _savedHitLayoutObjectId;
 
     public void Dispose()
     {
@@ -113,14 +116,24 @@ public unsafe partial class DebugGameCollision
             _infoInitialized = true;
         }
 
+        var framework = Framework.Instance();
+        var module    = framework != null ? framework->BGCollisionModule : null;
+
+        if (module == null || module->SceneManager == null)
+        {
+            ClearSavedHit();
+            return;
+        }
+
+        ValidateSavedHit(module->SceneManager);
+
         if (_savedHit != null)
         {
             ImGui.SameLine(0f, 6f * scale);
             if (ImGui.Button("重置射线命中"))
-                _savedHit = null;
+                ClearSavedHit();
         }
 
-        var module = Framework.Instance()->BGCollisionModule;
         ImGui.Dummy(new(0f, 4f * scale));
 
         using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(10f * scale, 5f * scale)))
@@ -166,8 +179,12 @@ public unsafe partial class DebugGameCollision
 
         foreach (var s in module->SceneManager->Scenes)
         {
+            if (s == null || s->Scene == null)
+                continue;
+
             DrawSceneColliders(s->Scene, i);
-            DrawSceneQuadtree(s->Scene->Quadtree, i);
+            if (s->Scene->Quadtree != null)
+                DrawSceneQuadtree(s->Scene->Quadtree, i);
             DrawSceneRaycasts(s, i);
             ++i;
         }
@@ -189,8 +206,17 @@ public unsafe partial class DebugGameCollision
         if (_raycastHook != null)
             return;
 
-        foreach (var s in Framework.Instance()->BGCollisionModule->SceneManager->Scenes)
+        var framework = Framework.Instance();
+        var module    = framework != null ? framework->BGCollisionModule : null;
+
+        if (module == null || module->SceneManager == null)
+            return;
+
+        foreach (var s in module->SceneManager->Scenes)
         {
+            if (s == null || s->VirtualTable == null)
+                continue;
+
             _raycastHook = gameInteropProvider.HookFromAddress<RaycastDelegate>((nint)s->VirtualTable->Raycast, RaycastDetour);
             break;
         }
@@ -325,14 +351,115 @@ public unsafe partial class DebugGameCollision
         else _tree.LeafNode("射线检测：无");
     }
 
+    private void ClearSavedHit()
+    {
+        _savedHit               = null;
+        _savedHitScene          = 0;
+        _savedHitLayout         = 0;
+        _savedHitLayoutObjectId = 0;
+    }
+
+    private static LayoutManager* GetActiveLayout()
+    {
+        var layoutWorld = LayoutWorld.Instance();
+        return layoutWorld != null ? layoutWorld->ActiveLayout : null;
+    }
+
+    private void ValidateSavedHit
+    (
+        SceneManager* sceneManager
+    )
+    {
+        if (_savedHit is not { } saved)
+            return;
+
+        var activeLayout = GetActiveLayout();
+
+        if (activeLayout == null || (nint)activeLayout != _savedHitLayout)
+        {
+            ClearSavedHit();
+            return;
+        }
+
+        foreach (var wrapper in sceneManager->Scenes)
+        {
+            if (wrapper == null || wrapper->Scene == null || (nint)wrapper->Scene != _savedHitScene)
+                continue;
+
+            if (IsSavedHitAliveInScene(wrapper->Scene, saved))
+                return;
+
+            break;
+        }
+
+        ClearSavedHit();
+    }
+
+    private bool IsSavedHitAliveInScene
+    (
+        Scene*        scene,
+        in RaycastHit saved
+    )
+    {
+        if (saved.Object == null)
+            return true;
+
+        if (!IsColliderAliveInScene(scene, saved.Object))
+            return false;
+
+        return saved.Object->LayoutObjectId == _savedHitLayoutObjectId;
+    }
+
+    private static bool IsColliderAliveInScene
+    (
+        Scene*    scene,
+        Collider* target
+    )
+    {
+        if (scene == null || target == null)
+            return false;
+
+        foreach (var coll in scene->Colliders)
+        {
+            if (coll == null)
+                continue;
+
+            if (coll == target)
+                return true;
+
+            if (coll->GetColliderType() != ColliderType.Streamed)
+                continue;
+
+            var streamed = (ColliderStreamed*)coll;
+
+            if (streamed->Header == null || streamed->Elements == null)
+                continue;
+
+            for (var i = 0; i < streamed->Header->NumMeshes; ++i)
+            {
+                var mesh = streamed->Elements[i].Mesh;
+
+                if (mesh != null && &mesh->Collider == target)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
     private RaycastHit? GetRaycastHit
     (
         SceneWrapper* s,
         Vector2       screenPos
     )
     {
-        if (_savedHit != null)
-            return _savedHit;
+        if (_savedHit is { } saved && (nint)s->Scene == _savedHitScene)
+        {
+            if ((nint)GetActiveLayout() == _savedHitLayout && IsSavedHitAliveInScene(s->Scene, saved))
+                return saved;
+
+            ClearSavedHit();
+        }
 
         var clipPos = new Vector3((2 * screenPos.X / dd.ViewportSize.X) - 1, 1 - (2 * screenPos.Y / dd.ViewportSize.Y), 1);
         Matrix4x4.Invert(dd.ViewProj, out var invViewProj);
@@ -360,7 +487,17 @@ public unsafe partial class DebugGameCollision
         if (s->Raycast(&res, _shownLayers.Raw, &arg))
         {
             if (_savedHit == null && ImGui.GetIO().KeyShift)
-                _savedHit = res;
+            {
+                var activeLayout = GetActiveLayout();
+
+                if (activeLayout != null && (res.Object == null || IsColliderAliveInScene(s->Scene, res.Object)))
+                {
+                    _savedHit               = res;
+                    _savedHitScene          = (nint)s->Scene;
+                    _savedHitLayout         = (nint)activeLayout;
+                    _savedHitLayoutObjectId = res.Object != null ? res.Object->LayoutObjectId : 0UL;
+                }
+            }
 
             return res;
         }
@@ -384,7 +521,10 @@ public unsafe partial class DebugGameCollision
                         globalVisitFlag ? "全局访问" : "无";
 
         var type           = coll->GetColliderType();
-        var layoutInstance = GameLayoutService.FindInstance(LayoutWorld.Instance()->ActiveLayout, (coll->LayoutObjectId << 32) | (coll->LayoutObjectId >> 32));
+        var activeLayout   = GetActiveLayout();
+        var layoutInstance = activeLayout != null ?
+                                 GameLayoutService.FindInstance(activeLayout, (coll->LayoutObjectId << 32) | (coll->LayoutObjectId >> 32)) :
+                                 null;
         var color = layoutInstance == null || layoutInstance->Id.Type is not InstanceType.BgPart and not InstanceType.CollisionBox ?
                         0xff00ffff :
                         0xffffffff;
@@ -445,7 +585,7 @@ public unsafe partial class DebugGameCollision
                             ($"Mesh {i}: file=tr{entry->MeshId:d4}.pcb, bounds={AABBStr(entry->Bounds)} == {(nint)elem->Mesh:X}###mesh_{i}", elem->Mesh == null);
                         if (mn.SelectedOrHovered && elem->Mesh != null)
                             VisualizeCollider(&elem->Mesh->Collider, _materialId, _materialMask, false);
-                        if (mn.Opened)
+                        if (mn.Opened && elem->Mesh != null)
                             DrawColliderMesh(elem->Mesh);
                     }
                 }
@@ -499,8 +639,8 @@ public unsafe partial class DebugGameCollision
                 break;
         }
 
-        if (layoutInstance != null)
-            DebugLayout.DrawInstance(_tree, "Layout instance:", LayoutWorld.Instance()->ActiveLayout, layoutInstance, this);
+        if (layoutInstance != null && activeLayout != null)
+            DebugLayout.DrawInstance(_tree, "Layout instance:", activeLayout, layoutInstance, this);
     }
 
     private void DrawColliderMesh
@@ -508,6 +648,9 @@ public unsafe partial class DebugGameCollision
         ColliderMesh* coll
     )
     {
+        if (coll == null)
+            return;
+
         DrawResource(coll->Resource);
 
         if (ImGui.Button("复制 translation"))

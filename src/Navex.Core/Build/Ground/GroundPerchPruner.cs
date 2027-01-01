@@ -10,11 +10,14 @@ namespace Navex.Core.Build.Ground;
 /// </summary>
 internal static class GroundPerchPruner
 {
-    // Navex builds ground regions with REGION_MIN_AREA = 48 cells (3.0 m^2 at 0.25m cell size).
-    // Candidate junk perches are compact isolated non-border rock nubs / pillar caps just above that threshold.
+    // Navex builds ground regions with REGION_MIN_AREA = 16 cells (1.0 m^2 at 0.25m cell size).
+    // Candidate junk perches are either compact isolated rock nubs/pillar caps (<= 2.25m extent, <= 4.25 m^2)
+    // or newly-preserved tiny/sliver isolated ledges below 3.0 m^2 (e.g. narrow cliff shelves).
     private const float JUNK_MAX_EXTENT = 2.25f;
 
     private const float JUNK_MAX_AREA = 4.25f;
+
+    private const float JUNK_SLIVER_MAX_AREA = 3.0f;
 
     private const float ENDPOINT_MATCH_RADIUS_XZ = 0.85f;
 
@@ -161,10 +164,12 @@ internal static class GroundPerchPruner
         {
             var extent = MathF.Max(maxX[c] - minX[c], maxZ[c] - minZ[c]);
 
+            var isCompactPerch = extent <= JUNK_MAX_EXTENT && area[c] <= JUNK_MAX_AREA;
+            var isSmallSliver  = area[c] < JUNK_SLIVER_MAX_AREA;
+
             if (!touchesTile[c] &&
                 !isProtected[c] &&
-                extent <= JUNK_MAX_EXTENT &&
-                area[c] <= JUNK_MAX_AREA)
+                (isCompactPerch || isSmallSliver))
             {
                 junk[c] = true;
                 anyJunk = true;

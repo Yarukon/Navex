@@ -4624,6 +4624,198 @@ public sealed class NavigationEngineTests
         }
     }
 
+    [Fact]
+    public void GroundNavBuilderPreservesSmallElevatedBalconyAndPrunesSliverLinks()
+    {
+        // 1) Reproduces d2f1 (Dravanian Forelands, ID:398) sightseeing vista balcony (BgPart 0x4E09A3, 2.75m x 3.31m)
+        //    protruding from the Gnath tower wall (BgPart 0x4E0943 analytic cylinder overlapping the cliff side).
+        //    After wall/cliff erosion ~21 cells (~1.31 m^2) remain and must produce landable ground navmesh.
+        var balconyScene = new BuildScene();
+
+        var inst7 = CreateEulerTransform(new(248.3910f, 13.8103f, 689.5042f), new(MathF.PI, -1.1610487f, MathF.PI), Vector3.One);
+        var shape7 = CreateEulerTransform(new(0f, 0.1f, 0f), Vector3.Zero, new(0.6f, 0.1f, 0.9f));
+        var bbMin7 = new Vector3(-2.7399f, -1.3746f, -0.0224f);
+        var bbMax7 = new Vector3(2.7706f,   0.2662f,  3.0280f);
+        var mb7    = Matrix4x4.CreateScale((bbMax7 - bbMin7) * 0.5f);
+        mb7.Translation = (bbMin7 + bbMax7) * 0.5f;
+        var full7 = mb7 * shape7 * inst7;
+        balconyScene.Meshes.Add("d2f1-obj07-balcony", CreateTransformedUnitBox(MeshType.AnalyticShape, full7, 0x6005UL));
+
+        var inst4  = CreateEulerTransform(new(247.9368f, 15.8771f, 689.2126f), new(MathF.PI, -1.0614376f, MathF.PI), Vector3.One);
+        var shape4 = CreateEulerTransform(new(0f, -0.7f, 0f), new(MathF.PI * 0.5f, 0f, 0f), new(0.7f, 0.1f, 0.5f));
+        var bbMin4 = new Vector3(-3.5479f, -4.6795f, -3.5588f);
+        var bbMax4 = new Vector3(3.6085f,   3.3449f,  0.7205f);
+        var sv4    = (bbMax4 - bbMin4) * 0.5f;
+        sv4.Z = sv4.X;
+        var mb4 = Matrix4x4.CreateScale(sv4);
+        mb4.Translation = (bbMin4 + bbMax4) * 0.5f;
+        var full4 = mb4 * shape4 * inst4;
+        balconyScene.Meshes.Add("d2f1-obj04-wall", CreateTransformedUnitCylinder(MeshType.CylinderMesh, full4, 0x206000UL));
+
+        // Ground far below so flight volume covers the tower region cleanly.
+        balconyScene.Meshes.Add("valley-floor", CreateQuadMesh(MeshType.Terrain, 210f, 290f, 650f, 730f, -10f, 0x7004UL));
+
+        // Small 2.0m x 2.0m freestanding boulder cap (~0.5m x 0.5m = 4 cells after erosion) must stay filtered out.
+        balconyScene.Meshes.Add("tiny-boulder", CreateBoxMesh(MeshType.FileMesh, new(230f, 0f, 670f), new(232f, 4f, 672f), 0x6005UL));
+
+        var options = new GroundBuildOptions { ClassifyUnlandableGround = true };
+        var ground  = new GroundNavBuilder().Build("test-d2f1-balcony", balconyScene, options);
+        var flight  = new FlightNavBuilder().Build("test-d2f1-balcony", balconyScene, new());
+
+        try
+        {
+            var query = new GroundSpatialQuery();
+            var vista = new Vector3(246.87f, 13.94f, 688.70f);
+            Assert.True(query.IsPointOnMesh(ground, vista, 0.5f), "Expected d2f1 sightseeing balcony to generate walkable navmesh");
+            Assert.False(query.IsPointOnMesh(ground, new(231f, 4.1f, 671f), 0.5f), "Expected 2m x 2m tiny boulder cap to stay filtered out");
+
+            var navData = new NavData("test-d2f1-balcony", ground, flight, LogicalLinkSet.Empty);
+            var plan    = CreateHybridPlanner().Plan(navData, new(new(235f, 22f, 682f), vista, true, 0.5f, AllowGroundFallback: false, StartInFlight: true));
+            Assert.Equal(PathfindStatus.Complete, plan.Status);
+            Assert.Contains(plan.Steps, s => s.Action == NavigationActionKind.Land);
+        }
+        finally
+        {
+            ground.Release();
+        }
+
+        // 2) Elongated dead-end mid-cliff sliver (2.0m x 5.0m -> ~0.50m x 3.50m = ~1.75 m^2 after erosion, extent 3.5m > 2.25m)
+        //    survives REGION_MIN_AREA=16 for direct landing/queries, but GroundPerchPruner must still prune redundant
+        //    auto-generated drop/jump links targeting it.
+        var sliverScene = new BuildScene();
+        sliverScene.Meshes.Add("ground", CreateBoxMesh(MeshType.FileMesh, new(4f, -1f, 8f), new(24f, 0f, 28f), 0x7005UL));
+        sliverScene.Meshes.Add("sliver", CreateBoxMesh(MeshType.FileMesh, new(12f, 0f, 13f), new(14f, 1.25f, 18f), 0x7005UL));
+
+        var sliverData = new GroundNavBuilder().Build("test-elongated-sliver-prune", sliverScene, new());
+
+        try
+        {
+            var query = new GroundSpatialQuery();
+            Assert.True(query.IsPointOnMesh(sliverData, new(13f, 1.3f, 15.5f), 0.5f), "Expected elongated 2m x 5m ledge to retain walkable mesh");
+
+            for (var t = 0; t < sliverData.Mesh.GetMaxTiles(); ++t)
+            {
+                var tile = sliverData.Mesh.GetTile(t);
+
+                if (tile?.data?.polys == null)
+                    continue;
+
+                for (var p = 0; p < tile.data.header.polyCount; ++p)
+                {
+                    var poly = tile.data.polys[p];
+
+                    if (poly.GetPolyType() != DtPolyTypes.DT_POLYTYPE_OFFMESH_CONNECTION ||
+                        poly.vertCount < 2)
+                        continue;
+
+                    var area = (NavmeshArea)poly.GetArea();
+
+                    if (area is not (NavmeshArea.GeneratedDropDown or NavmeshArea.GeneratedUpwardJump))
+                        continue;
+
+                    for (var endIdx = 0; endIdx < 2; ++endIdx)
+                    {
+                        var vx = tile.data.verts[(poly.verts[endIdx] * 3) + 0];
+                        var vy = tile.data.verts[(poly.verts[endIdx] * 3) + 1];
+                        var vz = tile.data.verts[(poly.verts[endIdx] * 3) + 2];
+
+                        var touchesSliver =
+                            vx >= 11.8f && vx <= 14.2f &&
+                            vz >= 12.8f && vz <= 18.2f &&
+                            vy >= 0.8f  && vy <= 1.7f;
+
+                        Assert.False(touchesSliver, $"Redundant elongated sliver link should have been pruned: ({vx:F2}, {vy:F2}, {vz:F2})");
+                    }
+                }
+            }
+        }
+        finally
+        {
+            sliverData.Release();
+        }
+
+        static Matrix4x4 CreateEulerTransform(Vector3 translation, Vector3 rotation, Vector3 scale) =>
+            Matrix4x4.CreateScale(scale) *
+            Matrix4x4.CreateRotationX(rotation.X) *
+            Matrix4x4.CreateRotationY(rotation.Y) *
+            Matrix4x4.CreateRotationZ(rotation.Z) *
+            Matrix4x4.CreateTranslation(translation);
+
+        static Matrix4x3 ToMatrix4x3(Matrix4x4 m) =>
+            new(new(m.M11, m.M12, m.M13), new(m.M21, m.M22, m.M23), new(m.M31, m.M32, m.M33), new(m.M41, m.M42, m.M43));
+
+        static AABB ComputeBounds(List<Vector3> verts, Matrix4x3 m)
+        {
+            var min = new Vector3(float.MaxValue);
+            var max = new Vector3(float.MinValue);
+
+            foreach (var v in verts)
+            {
+                var w = m.TransformCoordinate(v);
+                min = Vector3.Min(min, w);
+                max = Vector3.Max(max, w);
+            }
+
+            return new(min, max);
+        }
+
+        static Mesh CreateTransformedUnitBox(MeshType meshType, Matrix4x4 world, ulong material)
+        {
+            var xform = ToMatrix4x3(world);
+            var mesh  = CreateBoxMesh(meshType, new(-1f, -1f, -1f), new(1f, 1f, 1f), material);
+            var bounds = ComputeBounds(mesh.Parts[0].Vertices, xform);
+            mesh.Instances.Clear();
+            mesh.Instances.Add(new(1, xform, bounds, material, PrimitiveFlags.None, PrimitiveFlags.None, ulong.MaxValue));
+            return mesh;
+        }
+
+        static Mesh CreateTransformedUnitCylinder(MeshType meshType, Matrix4x4 world, ulong material)
+        {
+            const int segments = 16;
+            var       flags    = CollisionMaterial.GetFlags(material);
+            var       part     = new MeshPart();
+
+            for (var i = 0; i < segments; ++i)
+            {
+                var angle = 2f * MathF.PI * i / segments;
+                var x     = MathF.Cos(angle);
+                var z     = MathF.Sin(angle);
+                part.Vertices.Add(new(x, -1f, z));
+                part.Vertices.Add(new(x,  1f, z));
+            }
+
+            var botCenter = part.Vertices.Count;
+            part.Vertices.Add(new(0f, -1f, 0f));
+            var topCenter = part.Vertices.Count;
+            part.Vertices.Add(new(0f, 1f, 0f));
+
+            for (var i = 0; i < segments; ++i)
+            {
+                var next = (i + 1) % segments;
+                var b0   = i    * 2;
+                var t0   = b0   + 1;
+                var b1   = next * 2;
+                var t1   = b1   + 1;
+                part.Primitives.Add(new(b0, t0, b1, flags, material));
+                part.Primitives.Add(new(t0, t1, b1, flags, material));
+                part.Primitives.Add(new(botCenter, b0, b1, flags, material));
+                part.Primitives.Add(new(topCenter, t1, t0, flags, material));
+            }
+
+            part.LocalBounds = new(new(-1f, -1f, -1f), new(1f, 1f, 1f));
+            var xform  = ToMatrix4x3(world);
+            var bounds = ComputeBounds(part.Vertices, xform);
+            var mesh = new Mesh
+            {
+                MeshType    = meshType,
+                LocalBounds = part.LocalBounds
+            };
+            mesh.Parts.Add(part);
+            mesh.Instances.Add(new(2, xform, bounds, material, PrimitiveFlags.None, PrimitiveFlags.None, ulong.MaxValue));
+            return mesh;
+        }
+    }
+
     private static Mesh CreateInwardBoxMesh
     (
         MeshType meshType,

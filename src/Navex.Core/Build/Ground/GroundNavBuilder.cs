@@ -71,7 +71,7 @@ public sealed class GroundNavBuilder : IGroundBuilder
     // Half cells always kept clear of ledges, where the collision sphere alone would allow standing on the rim.
     private const int EROSION_EDGE_MARGIN = 3;
 
-    private const int REGION_MIN_AREA = 48;
+    private const int REGION_MIN_AREA = 16;
 
     private const int REGION_MERGE_AREA = 400;
 
